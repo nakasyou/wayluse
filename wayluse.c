@@ -29,11 +29,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "dump.h"
+
 #define CHUNK_SIZE      (16 * 1024)
 #define MAX_FDS         253 /* SCM_MAX_FD */
 #define MAX_QUEUE_BYTES (4 * 1024 * 1024)
 
 static int verbose;
+static int dump_enabled = 1;
 static volatile sig_atomic_t stop_flag;
 static volatile sig_atomic_t child_flag;
 
@@ -56,6 +59,7 @@ struct conn {
 	bool up_shut, cl_shut; /* shutdown(SHUT_WR) already sent */
 	bool dead;
 	int id;
+	struct dump_state *ds;
 	uint64_t bytes_up, bytes_down;
 	struct queue to_up;  /* client -> upstream */
 	struct queue to_cl;  /* upstream -> client */
@@ -98,7 +102,7 @@ static void queue_free(struct queue *q)
 
 /* Read one batch into a new chunk appended to q.
  * Returns 1 if more data may follow, 0 on orderly EOF, -1 on fatal error. */
-static int pump_read(int fd, struct queue *q)
+static int pump_read(int fd, struct queue *q, struct dump_state *ds, int dir)
 {
 	struct chunk *c = calloc(1, sizeof(*c));
 	if (!c)
@@ -138,6 +142,8 @@ static int pump_read(int fd, struct queue *q)
 				c->fds[c->nfds++] = fds[i];
 		}
 		queue_push(q, c);
+		if (ds)
+			dump_feed(ds, dir, c->data, c->len, c->fds, c->nfds);
 		return 1;
 	}
 
@@ -234,6 +240,7 @@ static void conn_free(struct conn *c)
 			"(%llu bytes up, %llu down)\n",
 			c->id, (unsigned long long)c->bytes_up,
 			(unsigned long long)c->bytes_down);
+	dump_free(c->ds);
 	close(c->cfd);
 	close(c->ufd);
 	queue_free(&c->to_up);
@@ -244,15 +251,17 @@ static void conn_free(struct conn *c)
 static void usage(FILE *f)
 {
 	fprintf(f,
-		"usage: wayluse [-n name] [-u upstream] [-v] [-- command [args...]]\n"
+		"usage: wayluse [-n name] [-u upstream] [-v] [-q] [-- command [args...]]\n"
 		"\n"
 		"Transparent Wayland socket proxy. Creates a socket in\n"
-		"$XDG_RUNTIME_DIR that relays clients to the real compositor.\n"
+		"$XDG_RUNTIME_DIR that relays clients to the real compositor\n"
+		"and dumps the parsed protocol to stdout.\n"
 		"\n"
 		"  -n NAME   socket name to create        (default: wayluse)\n"
 		"  -u NAME   upstream display to proxy to\n"
 		"            (default: $WAYLAND_DISPLAY, or wayland-0)\n"
-		"  -v        verbose logging\n"
+		"  -q        quiet: relay only, no protocol dump\n"
+		"  -v        verbose logging to stderr\n"
 		"  -h        this help\n"
 		"\n"
 		"Without COMMAND, runs in the foreground until killed:\n"
@@ -269,16 +278,19 @@ int main(int argc, char **argv)
 	const char *upstream = NULL;
 
 	int opt;
-	while ((opt = getopt(argc, argv, "n:u:vh")) != -1) {
+	while ((opt = getopt(argc, argv, "n:u:vqh")) != -1) {
 		switch (opt) {
 		case 'n': name = optarg; break;
 		case 'u': upstream = optarg; break;
 		case 'v': verbose = 1; break;
+		case 'q': dump_enabled = 0; break;
 		case 'h': usage(stdout); return 0;
 		default: usage(stderr); return 2;
 		}
 	}
 	char **cmd = argv + optind;
+
+	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	const char *runtime = getenv("XDG_RUNTIME_DIR");
 	if (!runtime || !*runtime) {
@@ -443,6 +455,8 @@ int main(int argc, char **argv)
 				c->cfd = cfd;
 				c->ufd = ufd;
 				c->id = ++next_id;
+				if (dump_enabled)
+					c->ds = dump_new(c->id);
 				c->next = conns;
 				conns = c;
 				if (verbose)
@@ -473,7 +487,8 @@ int main(int argc, char **argv)
 				continue;
 			}
 			if (rc & (POLLIN | POLLHUP)) {
-				int pr = pump_read(c->cfd, &c->to_up);
+				int pr = pump_read(c->cfd, &c->to_up,
+						   c->ds, DUMP_REQ);
 				if (pr == 0)
 					c->c_eof = true;
 				else if (pr < 0) {
@@ -482,7 +497,8 @@ int main(int argc, char **argv)
 				}
 			}
 			if (ru & (POLLIN | POLLHUP)) {
-				int pr = pump_read(c->ufd, &c->to_cl);
+				int pr = pump_read(c->ufd, &c->to_cl,
+						   c->ds, DUMP_EV);
 				if (pr == 0)
 					c->u_eof = true;
 				else if (pr < 0) {
