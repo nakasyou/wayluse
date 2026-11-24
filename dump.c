@@ -554,6 +554,14 @@ struct pbuf {
 	bool broken;
 };
 
+/* A live xdg_popup seen in the traffic: object id, its wl_surface,
+ * the parent wl_surface, and compositor-assigned geometry in
+ * parent-surface coordinates (from xdg_popup.configure). */
+struct popup_rec {
+	uint32_t popup, surface, parent;
+	int32_t x, y, w, h;
+};
+
 struct dump_state {
 	int conn_id;
 	struct objent *objs;
@@ -561,8 +569,16 @@ struct dump_state {
 	struct pbuf pb[2];
 	uint32_t last_pointer, last_keyboard;
 	uint32_t seat_version;
+	uint32_t last_enter_serial; /* last real wl_pointer.enter serial */
+	uint32_t last_press_serial; /* last real button/key down serial */
+	int injecting;             /* forged events in flight */
+	int mark_drop;             /* print marker for dropped req */
+	struct popup_rec popups[8];
+	int npopups;
 	int quiet;
 };
+
+static void *xrealloc(void *p, size_t n);
 
 static double t0;
 
@@ -771,6 +787,19 @@ trunc:
 	dprintf("<malformed>");
 }
 
+/* Remove popup records matching an xdg_popup object id or its
+ * wl_surface (either side may be destroyed first). */
+static void popup_del(struct dump_state *ds, uint32_t popup,
+		      uint32_t surface)
+{
+	for (int i = 0; i < ds->npopups; i++)
+		if (ds->popups[i].popup == popup ||
+		    ds->popups[i].surface == surface) {
+			ds->popups[i] = ds->popups[--ds->npopups];
+			i--;
+		}
+}
+
 static void dump_message(struct dump_state *ds, int dir, uint32_t oid,
 			 uint16_t op, const uint8_t *b, uint32_t blen)
 {
@@ -813,7 +842,8 @@ static void dump_message(struct dump_state *ds, int dir, uint32_t oid,
 		printf("%s@%u.%s(", e->name, oid, m->name);
 	dump_args(ds, pb, m, oid, dir, b, blen);
 	if (!ds->quiet) {
-		printf(")\n");
+		printf("%s\n", ds->mark_drop ? ") [dropped]" : ")");
+		ds->mark_drop = 0;
 		fflush(stdout);
 	}
 
@@ -857,11 +887,62 @@ static void dump_message(struct dump_state *ds, int dir, uint32_t oid,
 				free(*dst);
 				*dst = strndup((const char *)b + 4, sl - 1);
 			}
+		} else if (!strcmp(m->name, "get_popup") &&
+			   !strcmp(e->name, "xdg_surface") && blen >= 12) {
+			/* xdg_surface.get_popup(new id popup,
+			 *   parent xdg_surface, positioner):
+			 * e->aux is this surface's wl_surface. */
+			struct objent *par = obj_find(ds, le32(b + 4));
+			if (ds->npopups < 8) {
+				struct popup_rec *r =
+					&ds->popups[ds->npopups++];
+				r->popup = le32(b);
+				r->surface = e->aux;
+				r->parent = par ? par->aux : 0;
+				r->x = r->y = r->w = r->h = 0;
+			}
 		}
 	}
 
-	if (dir == DUMP_REQ && !strcmp(m->name, "destroy"))
+	/* Real compositor-issued input serials. Grabs/moves/drags are
+	 * validated against the serial of the last press (button down /
+	 * key down / touch down); set_cursor wants the pointer enter
+	 * serial. Forged events feed through here too, so skip while
+	 * injecting - they are not valid serials. */
+	if (dir == DUMP_EV && !ds->injecting && m && blen >= 4) {
+		if (!strcmp(e->name, "wl_pointer") &&
+		    !strcmp(m->name, "enter"))
+			ds->last_enter_serial = le32(b);
+		else if (blen >= 16 &&
+			 ((!strcmp(e->name, "wl_pointer") &&
+			   !strcmp(m->name, "button")) ||
+			  (!strcmp(e->name, "wl_keyboard") &&
+			   !strcmp(m->name, "key"))) &&
+			 le32(b + 12) == 1) /* state == pressed */
+			ds->last_press_serial = le32(b);
+		else if (!strcmp(e->name, "wl_touch") &&
+			 !strcmp(m->name, "down"))
+			ds->last_press_serial = le32(b);
+	}
+
+	/* Popup lifecycle: geometry + dismissal. */
+	if (dir == DUMP_EV && m && !strcmp(e->name, "xdg_popup")) {
+		if (!strcmp(m->name, "configure") && blen >= 16) {
+			for (int i = 0; i < ds->npopups; i++)
+				if (ds->popups[i].popup == oid) {
+					ds->popups[i].x = (int32_t)le32(b);
+					ds->popups[i].y = (int32_t)le32(b + 4);
+					ds->popups[i].w = (int32_t)le32(b + 8);
+					ds->popups[i].h = (int32_t)le32(b + 12);
+				}
+		} else if (!strcmp(m->name, "popup_done"))
+			popup_del(ds, oid, 0);
+	}
+
+	if (dir == DUMP_REQ && !strcmp(m->name, "destroy")) {
+		popup_del(ds, oid, oid);
 		obj_del(ds, oid);
+	}
 	if (dir == DUMP_EV && !strcmp(e->name, "wl_display") &&
 	    op == 1 && blen >= 4)
 		obj_del(ds, le32(b)); /* wl_display.delete_id */
@@ -873,6 +954,7 @@ int dump_target_info(struct dump_state *ds, struct dump_target *t)
 	t->pointer = ds->last_pointer;
 	t->keyboard = ds->last_keyboard;
 	t->seat_version = ds->seat_version;
+	t->real_serial = ds->last_press_serial;
 	for (int i = ds->nobj - 1; i >= 0; i--) {
 		struct objent *e = &ds->objs[i];
 		if (!strcmp(e->name, "xdg_toplevel") && e->aux) {
@@ -886,7 +968,179 @@ int dump_target_info(struct dump_state *ds, struct dump_target *t)
 			break;
 		}
 	}
+	for (int i = 0; i < ds->npopups; i++) {
+		t->popups[i].surface = ds->popups[i].surface;
+		t->popups[i].parent = ds->popups[i].parent;
+		t->popups[i].x = ds->popups[i].x;
+		t->popups[i].y = ds->popups[i].y;
+		t->popups[i].w = ds->popups[i].w;
+		t->popups[i].h = ds->popups[i].h;
+	}
+	t->npopups = ds->npopups;
 	return t->surface != 0;
+}
+
+void dump_set_injecting(struct dump_state *ds, int on)
+{
+	if (ds)
+		ds->injecting = on;
+}
+
+/* Requests whose serial argument the compositor validates. off =
+ * byte offset of the serial within the message body. kind: 0 = needs
+ * the last press serial (grabs/moves/drags), 1 = wants the pointer
+ * enter serial. soft: failure is non-fatal, keep the request when no
+ * usable serial is known; !soft: drop it (a rejected grab kills its
+ * popup; a dropped one still maps, non-grabbing). */
+struct serfix {
+	const char *iface, *method;
+	uint8_t off;
+	uint8_t kind;
+	uint8_t soft;
+};
+static const struct serfix serfixes[] = {
+	{ "xdg_popup", "grab", 4, 0, 0 },
+	{ "xdg_toplevel", "show_window_menu", 4, 0, 0 },
+	{ "xdg_toplevel", "move", 4, 0, 0 },
+	{ "xdg_toplevel", "resize", 4, 0, 0 },
+	{ "zxdg_popup_v6", "grab", 4, 0, 0 },
+	{ "zxdg_toplevel_v6", "show_window_menu", 4, 0, 0 },
+	{ "zxdg_toplevel_v6", "move", 4, 0, 0 },
+	{ "zxdg_toplevel_v6", "resize", 4, 0, 0 },
+	{ "wl_shell_surface", "move", 4, 0, 0 },
+	{ "wl_shell_surface", "resize", 4, 0, 0 },
+	{ "wl_shell_surface", "set_popup", 4, 0, 0 },
+	{ "wl_data_device", "start_drag", 12, 0, 0 },
+	{ "wl_pointer", "set_cursor", 0, 1, 1 },
+	{ "wl_data_device", "set_selection", 4, 0, 1 },
+	{ "zwp_primary_selection_device_v1", "set_selection", 4, 0, 1 },
+	{ "gtk_primary_selection_device", "set_selection", 4, 0, 1 },
+	{ "xdg_activation_token_v1", "set_serial", 0, 0, 1 },
+};
+
+/* returns 0 keep, 1 patch serial to *ser at *off, -1 drop */
+static int req_action(struct dump_state *ds, struct objent *e,
+		      const struct method *m, uint32_t blen, uint8_t *off,
+		      uint32_t *ser)
+{
+	if (!e || !m)
+		return 0;
+	for (size_t i = 0; i < sizeof(serfixes) / sizeof(serfixes[0]);
+	     i++)
+		if (!strcmp(e->name, serfixes[i].iface) &&
+		    !strcmp(m->name, serfixes[i].method)) {
+			uint32_t s = serfixes[i].kind
+				? ds->last_enter_serial
+				: ds->last_press_serial;
+			if ((uint32_t)serfixes[i].off + 4 > blen)
+				return 0;
+			if (s) {
+				*off = serfixes[i].off;
+				*ser = s;
+				return 1;
+			}
+			return serfixes[i].soft ? 0 : -1;
+		}
+	return 0;
+}
+
+/* Shared message-boundary walk over pb->data. Each complete message
+ * goes to dump_message. `filter` enables REQ splicing: serial
+ * arguments are rewritten to the last real input serial, and
+ * no-serial grabs are dropped. Kept messages are emitted to `out`
+ * when non-NULL (up to cap bytes; overflow stays buffered for
+ * later flush calls). Consumed bytes leave pb->data. */
+static size_t walk(struct dump_state *ds, int dir, uint8_t *out,
+		   size_t cap, int filter)
+{
+	struct pbuf *pb = &ds->pb[dir];
+	size_t off = 0, o = 0;
+
+	if (pb->broken) {
+		size_t n = pb->len;
+		if (out) { /* fail open: emit as much as fits */
+			n = n < cap ? n : cap;
+			memcpy(out, pb->data, n);
+		}
+		pb->len -= n;
+		memmove(pb->data, pb->data + n, pb->len);
+		return out ? n : 0;
+	}
+
+	while (pb->len - off >= 8) {
+		uint32_t obj = le32(pb->data + off);
+		uint16_t op = (uint16_t)(pb->data[off + 4] |
+					 pb->data[off + 5] << 8);
+		uint32_t sz = (uint32_t)pb->data[off + 6] |
+			      (uint32_t)pb->data[off + 7] << 8;
+		if (sz < 8 || sz > (1u << 22)) {
+			if (!ds->quiet)
+				printf("[%10.3f] [c%d] %s !! desync: bad size %u, "
+				       "dump disabled for this direction\n",
+				       now_ms(), ds->conn_id,
+				       dir == DUMP_EV ? " -> " : "    ", sz);
+			pb->broken = true;
+			break;
+		}
+		if (pb->len - off < sz)
+			break;
+
+		uint8_t poff = 0;
+		uint32_t pser = 0;
+		int act = 0;
+		if (filter && dir == DUMP_REQ) {
+			struct objent *e = obj_find(ds, obj);
+			const struct method *tab =
+				e && e->def ? e->def->req : NULL;
+			int n = nmethods(tab);
+			const struct method *m =
+				op < n ? &tab[op] : NULL;
+			act = req_action(ds, e, m, sz - 8, &poff, &pser);
+			if (act == -1)
+				ds->mark_drop = 1;
+		}
+		if (out && act >= 0 && o + sz > cap)
+			break; /* no room; leave for flush */
+		dump_message(ds, dir, obj, op, pb->data + off + 8, sz - 8);
+		if (out && act >= 0) {
+			memcpy(out + o, pb->data + off, sz);
+			if (act == 1)
+				memcpy(out + o + 8 + poff, &pser, 4);
+			o += sz;
+		}
+		off += sz;
+	}
+
+	if (off) {
+		pb->len -= off;
+		memmove(pb->data, pb->data + off, pb->len);
+	}
+	if (pb->nused) {
+		pb->nfds -= pb->nused;
+		memmove(pb->fds, pb->fds + pb->nused,
+			pb->nfds * sizeof(int));
+		pb->nused = 0;
+	}
+	return o;
+}
+
+size_t dump_splice_req(struct dump_state *ds, uint8_t *data, size_t len)
+{
+	struct pbuf *pb = &ds->pb[DUMP_REQ];
+
+	if (pb->len + len > pb->cap) {
+		pb->cap = (pb->cap + len) * 2 + 4096;
+		pb->data = xrealloc(pb->data, pb->cap);
+	}
+	memcpy(pb->data + pb->len, data, len);
+	pb->len += len;
+
+	return walk(ds, DUMP_REQ, data, len, 1);
+}
+
+size_t dump_splice_flush(struct dump_state *ds, uint8_t *out, size_t cap)
+{
+	return walk(ds, DUMP_REQ, out, cap, 1);
 }
 
 /* ---------------- feed ---------------- */
@@ -929,36 +1183,5 @@ void dump_feed(struct dump_state *ds, int dir, const uint8_t *data,
 		return;
 	}
 
-	size_t off = 0;
-	while (pb->len - off >= 8) {
-		uint32_t obj = le32(pb->data + off);
-		uint16_t op = (uint16_t)(pb->data[off + 4] |
-					 pb->data[off + 5] << 8);
-		uint32_t sz = (uint32_t)pb->data[off + 6] |
-			      (uint32_t)pb->data[off + 7] << 8;
-		if (sz < 8 || sz > (1u << 22)) {
-			if (!ds->quiet)
-				printf("[%10.3f] [c%d] %s !! desync: bad size %u, "
-				       "dump disabled for this direction\n",
-				       now_ms(), ds->conn_id,
-				       dir == DUMP_EV ? " -> " : "    ", sz);
-			pb->broken = true;
-			break;
-		}
-		if (pb->len - off < sz)
-			break;
-		dump_message(ds, dir, obj, op, pb->data + off + 8, sz - 8);
-		off += sz;
-	}
-
-	if (off) {
-		pb->len -= off;
-		memmove(pb->data, pb->data + off, pb->len);
-	}
-	if (pb->nused) {
-		pb->nfds -= pb->nused;
-		memmove(pb->fds, pb->fds + pb->nused,
-			pb->nfds * sizeof(int));
-		pb->nused = 0;
-	}
+	walk(ds, dir, NULL, 0, 0);
 }

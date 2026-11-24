@@ -146,6 +146,32 @@ static int pump_read(int fd, struct queue *q, struct conn *cn, int dir)
 			for (int i = 0; i < cnt && c->nfds < MAX_FDS; i++)
 				c->fds[c->nfds++] = fds[i];
 		}
+		if (cn->ds && dir == DUMP_REQ && c->nfds == 0) {
+			/* request-direction filter: serial args on
+			 * grabs/moves get rewritten to the last real
+			 * input serial; grabs with none are dropped so
+			 * popups still map (non-grabbing). Chunks with
+			 * fds bypass the filter - serial requests
+			 * never carry fds. */
+			c->len = dump_splice_req(cn->ds, c->data, c->len);
+			if (c->len)
+				queue_push(q, c);
+			else
+				free(c);
+			for (;;) { /* drain buffered complete messages */
+				struct chunk *x = calloc(1, sizeof(*x));
+				if (!x)
+					die("malloc");
+				x->len = dump_splice_flush(cn->ds, x->data,
+							 sizeof(x->data));
+				if (!x->len) {
+					free(x);
+					break;
+				}
+				queue_push(q, x);
+			}
+			return 1;
+		}
 		queue_push(q, c);
 		if (cn->ds)
 			dump_feed(cn->ds, dir, c->data, c->len, c->fds, c->nfds);
@@ -463,6 +489,47 @@ static struct conn *find_conn(struct conn *conns, const char *sel,
 	return NULL;
 }
 
+/* Accumulate a popup's origin through its parent chain into
+ * toplevel-surface (window) coordinates. */
+static void popup_abs(const struct dump_target *t, int idx,
+		      int32_t *ox, int32_t *oy)
+{
+	const struct dump_popup *p = &t->popups[idx];
+	int32_t x = p->x, y = p->y;
+	for (int i = 0; i < t->npopups; i++)
+		if (t->popups[i].surface == p->parent) {
+			int32_t px, py;
+			popup_abs(t, i, &px, &py);
+			x += px;
+			y += py;
+			break;
+		}
+	*ox = x;
+	*oy = y;
+}
+
+/* Map window coords to the surface that owns them: a live popup
+ * (context menu/dropdown) if the point is inside one, else the
+ * toplevel. Returns the target wl_surface, sets *lx, *ly to
+ * surface-local coords. */
+static uint32_t pick_surface(const struct dump_target *t, int x, int y,
+			     int *lx, int *ly)
+{
+	for (int i = t->npopups - 1; i >= 0; i--) {
+		const struct dump_popup *p = &t->popups[i];
+		int32_t ox, oy;
+		popup_abs(t, i, &ox, &oy);
+		if (x >= ox && x < ox + p->w && y >= oy && y < oy + p->h) {
+			*lx = x - (int)ox;
+			*ly = y - (int)oy;
+			return p->surface;
+		}
+	}
+	*lx = x;
+	*ly = y;
+	return t->surface;
+}
+
 /* Queue the forged batch to a conn's client-facing queue. */
 static void inject(struct conn *c, struct injbuf *in)
 {
@@ -472,8 +539,11 @@ static void inject(struct conn *c, struct injbuf *in)
 	ck->len = in->len;
 	memcpy(ck->data, in->data, in->len);
 	queue_push(&c->to_cl, ck);
-	if (c->ds) /* also decode forged events into the dump */
+	if (c->ds) { /* also decode forged events into the dump */
+		dump_set_injecting(c->ds, 1);
 		dump_feed(c->ds, DUMP_EV, ck->data, ck->len, NULL, 0);
+		dump_set_injecting(c->ds, 0);
+	}
 }
 
 /* Process one ctl command line; writes reply into out (NUL-terminated). */
@@ -495,10 +565,18 @@ static void ctl_process(struct conn *conns, char *line,
 			struct dump_target t;
 			dump_target_info(c->ds, &t);
 			off += snprintf(out + off, outlen - off,
-					"conn=%d surface=%u pointer=%u keyboard=%u seatv=%u app_id=\"%s\" title=\"%s\"\n",
+					"conn=%d surface=%u pointer=%u keyboard=%u seatv=%u real_ser=%u popups=%d app_id=\"%s\" title=\"%s\"\n",
 					c->id, t.surface, t.pointer,
 					t.keyboard, t.seat_version,
+					t.real_serial, t.npopups,
 					t.app_id, t.title);
+			for (int i = 0; i < t.npopups; i++)
+				off += snprintf(out + off, outlen - off,
+						"  popup surf=%u parent=%u %d,%d %dx%d\n",
+						t.popups[i].surface,
+						t.popups[i].parent,
+						t.popups[i].x, t.popups[i].y,
+						t.popups[i].w, t.popups[i].h);
 		}
 		snprintf(out + off, outlen - off, "end\n");
 		return;
@@ -586,8 +664,12 @@ static void ctl_process(struct conn *conns, char *line,
 			return;
 		}
 		int x = atoi(xs), y = atoi(ys);
-		P_ENTER(t.pointer, inj_serial++, t.surface, x, y);
-		P_MOTION(t.pointer, now, x, y);
+		int lx, ly;
+		uint32_t surf = pick_surface(&t, x, y, &lx, &ly);
+		if (surf != t.surface)
+			P_LEAVE(t.pointer, inj_serial++, t.surface);
+		P_ENTER(t.pointer, inj_serial++, surf, lx, ly);
+		P_MOTION(t.pointer, now, lx, ly);
 		if (!strcmp(cmd, "click")) {
 			uint32_t btn = 0x110; /* BTN_LEFT */
 			if (bs) {
@@ -599,7 +681,7 @@ static void ctl_process(struct conn *conns, char *line,
 			P_BUTTON(t.pointer, inj_serial++, now + 30, btn, 0);
 		}
 		inj_frame(&in, t.pointer);
-		P_LEAVE(t.pointer, inj_serial++, t.surface);
+		P_LEAVE(t.pointer, inj_serial++, surf);
 		inject(c, &in);
 		snprintf(out, outlen, "ok\n");
 		return;
@@ -617,7 +699,11 @@ static void ctl_process(struct conn *conns, char *line,
 		}
 		int x = atoi(xs), y = atoi(ys);
 		int dx = atoi(dxs), dy = atoi(dys);
-		P_ENTER(t.pointer, inj_serial++, t.surface, x, y);
+		int lx, ly;
+		uint32_t surf = pick_surface(&t, x, y, &lx, &ly);
+		if (surf != t.surface)
+			P_LEAVE(t.pointer, inj_serial++, t.surface);
+		P_ENTER(t.pointer, inj_serial++, surf, lx, ly);
 		if (dx) {
 			P_DISCRETE(t.pointer, 1, dx / 15);
 			P_AXIS(t.pointer, now, 1, dx);
@@ -627,7 +713,7 @@ static void ctl_process(struct conn *conns, char *line,
 			P_AXIS(t.pointer, now, 0, dy);
 		}
 		inj_frame(&in, t.pointer);
-		P_LEAVE(t.pointer, inj_serial++, t.surface);
+		P_LEAVE(t.pointer, inj_serial++, surf);
 		inject(c, &in);
 		snprintf(out, outlen, "ok\n");
 		return;
