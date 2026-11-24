@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include "dump.h"
+#include "x11dump.h"
 
 #define CHUNK_SIZE      (16 * 1024)
 #define MAX_FDS         253 /* SCM_MAX_FD */
@@ -60,6 +61,7 @@ struct conn {
 	bool dead;
 	int id;
 	struct dump_state *ds;
+	struct x11_state *xs;
 	uint64_t bytes_up, bytes_down;
 	struct queue to_up;  /* client -> upstream */
 	struct queue to_cl;  /* upstream -> client */
@@ -102,7 +104,7 @@ static void queue_free(struct queue *q)
 
 /* Read one batch into a new chunk appended to q.
  * Returns 1 if more data may follow, 0 on orderly EOF, -1 on fatal error. */
-static int pump_read(int fd, struct queue *q, struct dump_state *ds, int dir)
+static int pump_read(int fd, struct queue *q, struct conn *cn, int dir)
 {
 	struct chunk *c = calloc(1, sizeof(*c));
 	if (!c)
@@ -142,8 +144,10 @@ static int pump_read(int fd, struct queue *q, struct dump_state *ds, int dir)
 				c->fds[c->nfds++] = fds[i];
 		}
 		queue_push(q, c);
-		if (ds)
-			dump_feed(ds, dir, c->data, c->len, c->fds, c->nfds);
+		if (cn->ds)
+			dump_feed(cn->ds, dir, c->data, c->len, c->fds, c->nfds);
+		if (cn->xs)
+			x11_feed(cn->xs, dir, c->data, c->len, c->fds, c->nfds);
 		return 1;
 	}
 
@@ -208,6 +212,49 @@ static int pump_write(int fd, struct queue *q, uint64_t *total)
 	return 0;
 }
 
+/* Bind + listen on a UNIX socket. If abstract, path becomes the
+ * Linux abstract name (leading NUL); else it's a filesystem path
+ * which is unlinked first. Returns fd or -1. */
+static int listen_unix(const char *path, bool abstract)
+{
+	int fd = socket(AF_UNIX,
+			SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd < 0)
+		return -1;
+
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	if (abstract) {
+		size_t pl = strlen(path);
+		if (pl + 1 >= sizeof(addr.sun_path)) {
+			close(fd);
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		memcpy(addr.sun_path + 1, path, pl);
+	} else {
+		if (strlen(path) >= sizeof(addr.sun_path)) {
+			close(fd);
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		strcpy(addr.sun_path, path);
+		unlink(path);
+	}
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		int e = errno;
+		close(fd);
+		errno = e;
+		return -1;
+	}
+	if (listen(fd, 64) < 0) {
+		int e = errno;
+		close(fd);
+		errno = e;
+		return -1;
+	}
+	return fd;
+}
+
 static int connect_upstream(const char *path)
 {
 	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -241,6 +288,7 @@ static void conn_free(struct conn *c)
 			c->id, (unsigned long long)c->bytes_up,
 			(unsigned long long)c->bytes_down);
 	dump_free(c->ds);
+	x11_free(c->xs);
 	close(c->cfd);
 	close(c->ufd);
 	queue_free(&c->to_up);
@@ -252,6 +300,7 @@ static void usage(FILE *f)
 {
 	fprintf(f,
 		"usage: wayluse [-n name] [-u upstream] [-v] [-q] [-- command [args...]]\n"
+		"       wayluse -x DISPLAY [-u :upstream] [-v] [-q] [-- command [args...]]\n"
 		"\n"
 		"Transparent Wayland socket proxy. Creates a socket in\n"
 		"$XDG_RUNTIME_DIR that relays clients to the real compositor\n"
@@ -260,6 +309,8 @@ static void usage(FILE *f)
 		"  -n NAME   socket name to create        (default: wayluse)\n"
 		"  -u NAME   upstream display to proxy to\n"
 		"            (default: $WAYLAND_DISPLAY, or wayland-0)\n"
+		"  -x N      X11 mode: create display :N proxying $DISPLAY\n"
+		"            (use with XWayland/xwayland-satellite)\n"
 		"  -q        quiet: relay only, no protocol dump\n"
 		"  -v        verbose logging to stderr\n"
 		"  -h        this help\n"
@@ -267,94 +318,144 @@ static void usage(FILE *f)
 		"Without COMMAND, runs in the foreground until killed:\n"
 		"  wayluse &\n"
 		"  WAYLAND_DISPLAY=wayluse foot\n"
+		"  wayluse -x 66 &\n"
+		"  DISPLAY=:66 xterm\n"
 		"\n"
-		"With COMMAND, spawns it with WAYLAND_DISPLAY set and exits with it:\n"
-		"  wayluse -- foot\n");
+		"With COMMAND, spawns it with WAYLAND_DISPLAY/DISPLAY set and exits with it:\n"
+		"  wayluse -- foot\n"
+		"  wayluse -x 66 -- xterm\n");
 }
 
 int main(int argc, char **argv)
 {
 	const char *name = "wayluse";
 	const char *upstream = NULL;
+	int x_display = -1;
 
 	int opt;
-	while ((opt = getopt(argc, argv, "n:u:vqh")) != -1) {
+	while ((opt = getopt(argc, argv, "n:u:x:vqh")) != -1) {
 		switch (opt) {
 		case 'n': name = optarg; break;
 		case 'u': upstream = optarg; break;
+		case 'x': x_display = atoi(optarg); break;
 		case 'v': verbose = 1; break;
 		case 'q': dump_enabled = 0; break;
 		case 'h': usage(stdout); return 0;
 		default: usage(stderr); return 2;
 		}
 	}
+	if (x_display < -1 || x_display > 99) {
+		fprintf(stderr, "wayluse: bad display number for -x\n");
+		return 2;
+	}
 	char **cmd = argv + optind;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	const char *runtime = getenv("XDG_RUNTIME_DIR");
-	if (!runtime || !*runtime) {
-		fprintf(stderr, "wayluse: XDG_RUNTIME_DIR is not set\n");
-		return 1;
-	}
-
-	if (!upstream)
-		upstream = getenv("WAYLAND_DISPLAY");
-	if (!upstream || !*upstream)
-		upstream = "wayland-0";
-
 	char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 	char up_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
-	int rl = snprintf(sock_path, sizeof(sock_path),
-			  name[0] == '/' ? "%s" : "%s/%s",
-			  name[0] == '/' ? name : runtime,
-			  name[0] == '/' ? NULL : name);
-	int ul = snprintf(up_path, sizeof(up_path),
-			  upstream[0] == '/' ? "%s" : "%s/%s",
-			  upstream[0] == '/' ? upstream : runtime,
-			  upstream[0] == '/' ? NULL : upstream);
-	if (rl < 0 || (size_t)rl >= sizeof(sock_path) ||
-	    ul < 0 || (size_t)ul >= sizeof(up_path)) {
-		fprintf(stderr, "wayluse: socket path too long\n");
-		return 1;
+
+	if (x_display >= 0) {
+		snprintf(sock_path, sizeof(sock_path),
+			 "/tmp/.X11-unix/X%d", x_display);
+		if (!upstream)
+			upstream = getenv("DISPLAY");
+		if (!upstream || !*upstream)
+			upstream = ":0";
+		if (upstream[0] == '/') {
+			snprintf(up_path, sizeof(up_path), "%s", upstream);
+		} else {
+			const char *d = upstream;
+			if (*d == ':')
+				d++;
+			snprintf(up_path, sizeof(up_path),
+				 "/tmp/.X11-unix/X%d", atoi(d));
+		}
+	} else {
+		if (!runtime || !*runtime) {
+			fprintf(stderr, "wayluse: XDG_RUNTIME_DIR is not set\n");
+			return 1;
+		}
+		if (!upstream)
+			upstream = getenv("WAYLAND_DISPLAY");
+		if (!upstream || !*upstream)
+			upstream = "wayland-0";
+
+		int rl = snprintf(sock_path, sizeof(sock_path),
+				  name[0] == '/' ? "%s" : "%s/%s",
+				  name[0] == '/' ? name : runtime,
+				  name[0] == '/' ? NULL : name);
+		int ul = snprintf(up_path, sizeof(up_path),
+				  upstream[0] == '/' ? "%s" : "%s/%s",
+				  upstream[0] == '/' ? upstream : runtime,
+				  upstream[0] == '/' ? NULL : upstream);
+		if (rl < 0 || (size_t)rl >= sizeof(sock_path) ||
+		    ul < 0 || (size_t)ul >= sizeof(up_path)) {
+			fprintf(stderr, "wayluse: socket path too long\n");
+			return 1;
+		}
 	}
 
-	/* Lock file reserves the display name, like libwayland-server. */
-	size_t llen = strlen(sock_path) + 6;
-	char *lock_path = malloc(llen);
-	if (!lock_path)
-		die("malloc");
-	snprintf(lock_path, llen, "%s.lock", sock_path);
+	char *lock_path = NULL;
+	int lock_fd = -1;
+	int listen_fds[2];
+	int nlisten = 0;
 
-	int lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-	if (lock_fd < 0)
-		die("cannot create lock file");
-	if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
-		if (errno == EWOULDBLOCK)
-			fprintf(stderr, "wayluse: display name '%s' is already in use\n",
-				name);
-		else
-			perror("wayluse: flock");
-		return 1;
+	if (x_display >= 0) {
+		/* Linux X clients try the abstract socket first, then the
+		 * filesystem one; provide both. No .lock convention here. */
+		int afd = listen_unix(sock_path, true);
+		if (afd < 0) {
+			fprintf(stderr,
+				"wayluse: X display :%d is in use or unbindable: %s\n",
+				x_display, strerror(errno));
+			return 1;
+		}
+		listen_fds[nlisten++] = afd;
+		int ffd = listen_unix(sock_path, false);
+		if (ffd < 0)
+			die("bind");
+		listen_fds[nlisten++] = ffd;
+	} else {
+		/* Lock file reserves the display name, like libwayland-server. */
+		size_t llen = strlen(sock_path) + 6;
+		lock_path = malloc(llen);
+		if (!lock_path)
+			die("malloc");
+		snprintf(lock_path, llen, "%s.lock", sock_path);
+
+		lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+		if (lock_fd < 0)
+			die("cannot create lock file");
+		if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+			if (errno == EWOULDBLOCK)
+				fprintf(stderr, "wayluse: display name '%s' is already in use\n",
+					name);
+			else
+				perror("wayluse: flock");
+			return 1;
+		}
+
+		int lfd = listen_unix(sock_path, false);
+		if (lfd < 0)
+			die("bind");
+		listen_fds[nlisten++] = lfd;
 	}
 
-	int listen_fd = socket(AF_UNIX,
-			       SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-	if (listen_fd < 0)
-		die("socket");
-
-	struct sockaddr_un addr = { .sun_family = AF_UNIX };
-	strcpy(addr.sun_path, sock_path);
-	unlink(sock_path); /* stale socket; lock holder owns the name */
-	if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
-		die("bind");
-	if (listen(listen_fd, 64) < 0)
-		die("listen");
-
-	fprintf(stderr, "wayluse: listening on %s\n", sock_path);
-	fprintf(stderr, "wayluse: proxying to %s\n", up_path);
-	fprintf(stderr, "wayluse: run clients with: WAYLAND_DISPLAY=%s <command>\n",
-		name);
+	if (x_display >= 0) {
+		fprintf(stderr, "wayluse: listening on %s (X :%d)\n",
+			sock_path, x_display);
+		fprintf(stderr, "wayluse: proxying to %s\n", up_path);
+		fprintf(stderr,
+			"wayluse: run clients with: DISPLAY=:%d <command>\n",
+			x_display);
+	} else {
+		fprintf(stderr, "wayluse: listening on %s\n", sock_path);
+		fprintf(stderr, "wayluse: proxying to %s\n", up_path);
+		fprintf(stderr, "wayluse: run clients with: WAYLAND_DISPLAY=%s <command>\n",
+			name);
+	}
 
 	struct sigaction sa = { .sa_handler = on_signal };
 	sigemptyset(&sa.sa_mask);
@@ -370,9 +471,14 @@ int main(int argc, char **argv)
 
 	pid_t child = -1;
 	if (*cmd) {
+		char disp[16];
+		snprintf(disp, sizeof(disp), ":%d", x_display);
 		child = fork();
 		if (child == 0) {
-			setenv("WAYLAND_DISPLAY", name, 1);
+			if (x_display >= 0)
+				setenv("DISPLAY", disp, 1);
+			else
+				setenv("WAYLAND_DISPLAY", name, 1);
 			execvp(cmd[0], cmd);
 			fprintf(stderr, "wayluse: execvp %s: %s\n",
 				cmd[0], strerror(errno));
@@ -390,19 +496,21 @@ int main(int argc, char **argv)
 		for (struct conn *c = conns; c; c = c->next)
 			nconn++;
 
-		struct pollfd *pfds = malloc((1 + 2 * nconn) * sizeof(*pfds));
+		struct pollfd *pfds = malloc((nlisten + 2 * nconn) * sizeof(*pfds));
 		struct conn **carr = malloc((nconn ? nconn : 1) * sizeof(*carr));
 		if (!pfds || !carr)
 			die("malloc");
 
-		pfds[0].fd = listen_fd;
-		pfds[0].events = POLLIN;
-		pfds[0].revents = 0;
+		for (int l = 0; l < nlisten; l++) {
+			pfds[l].fd = listen_fds[l];
+			pfds[l].events = POLLIN;
+			pfds[l].revents = 0;
+		}
 
 		size_t i = 0;
 		for (struct conn *c = conns; c; c = c->next, i++) {
-			struct pollfd *pc = &pfds[1 + 2 * i];
-			struct pollfd *pu = &pfds[2 + 2 * i];
+			struct pollfd *pc = &pfds[nlisten + 2 * i];
+			struct pollfd *pu = &pfds[nlisten + 2 * i + 1];
 			carr[i] = c;
 			pc->fd = c->cfd;
 			pu->fd = c->ufd;
@@ -418,7 +526,7 @@ int main(int argc, char **argv)
 				pu->events |= POLLOUT;
 		}
 
-		int r = poll(pfds, 1 + 2 * nconn, -1);
+		int r = poll(pfds, nlisten + 2 * nconn, -1);
 		if (r < 0) {
 			free(pfds);
 			free(carr);
@@ -428,15 +536,17 @@ int main(int argc, char **argv)
 			break;
 		}
 
-		if (pfds[0].revents & (POLLERR | POLLNVAL)) {
-			fprintf(stderr, "wayluse: listen socket error\n");
-			free(pfds);
-			free(carr);
-			break;
-		}
-		if (pfds[0].revents & POLLIN) {
+		bool lerr = false;
+		for (int l = 0; l < nlisten; l++) {
+			if (pfds[l].revents & (POLLERR | POLLNVAL)) {
+				fprintf(stderr, "wayluse: listen socket error\n");
+				lerr = true;
+				break;
+			}
+			if (!(pfds[l].revents & POLLIN))
+				continue;
 			for (;;) {
-				int cfd = accept4(listen_fd, NULL, NULL,
+				int cfd = accept4(listen_fds[l], NULL, NULL,
 						  SOCK_CLOEXEC | SOCK_NONBLOCK);
 				if (cfd < 0)
 					break;
@@ -455,8 +565,12 @@ int main(int argc, char **argv)
 				c->cfd = cfd;
 				c->ufd = ufd;
 				c->id = ++next_id;
-				if (dump_enabled)
-					c->ds = dump_new(c->id);
+				if (dump_enabled) {
+					if (x_display >= 0)
+						c->xs = x11_new(c->id);
+					else
+						c->ds = dump_new(c->id);
+				}
 				c->next = conns;
 				conns = c;
 				if (verbose)
@@ -465,11 +579,16 @@ int main(int argc, char **argv)
 						c->id);
 			}
 		}
+		if (lerr) {
+			free(pfds);
+			free(carr);
+			break;
+		}
 
 		for (i = 0; i < nconn; i++) {
 			struct conn *c = carr[i];
-			short rc = pfds[1 + 2 * i].revents;
-			short ru = pfds[2 + 2 * i].revents;
+			short rc = pfds[nlisten + 2 * i].revents;
+			short ru = pfds[nlisten + 2 * i + 1].revents;
 
 			if (rc & (POLLERR | POLLNVAL) ||
 			    ru & (POLLERR | POLLNVAL)) {
@@ -488,7 +607,7 @@ int main(int argc, char **argv)
 			}
 			if (rc & (POLLIN | POLLHUP)) {
 				int pr = pump_read(c->cfd, &c->to_up,
-						   c->ds, DUMP_REQ);
+						   c, DUMP_REQ);
 				if (pr == 0)
 					c->c_eof = true;
 				else if (pr < 0) {
@@ -498,7 +617,7 @@ int main(int argc, char **argv)
 			}
 			if (ru & (POLLIN | POLLHUP)) {
 				int pr = pump_read(c->ufd, &c->to_cl,
-						   c->ds, DUMP_EV);
+						   c, DUMP_EV);
 				if (pr == 0)
 					c->u_eof = true;
 				else if (pr < 0) {
@@ -554,10 +673,14 @@ int main(int argc, char **argv)
 			code = 128 + WTERMSIG(status);
 	}
 
-	close(listen_fd);
-	close(lock_fd);
+	for (int l = 0; l < nlisten; l++)
+		close(listen_fds[l]);
+	if (lock_fd >= 0)
+		close(lock_fd);
 	unlink(sock_path);
-	unlink(lock_path);
-	free(lock_path);
+	if (lock_path) {
+		unlink(lock_path);
+		free(lock_path);
+	}
 	return code;
 }
