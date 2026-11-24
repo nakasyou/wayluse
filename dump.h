@@ -30,6 +30,8 @@ struct dump_target {
 	char title[160];
 	struct dump_popup popups[8];
 	int npopups;
+	int nkeymap;       /* inverted keymap entries (0 = none seen) */
+	uint32_t shotbuf;  /* shm buffer committed to the target surface */
 };
 
 struct dump_state *dump_new(int conn_id, int quiet);
@@ -54,5 +56,15 @@ void dump_set_injecting(struct dump_state *ds, int on);
 /* Fill *t with the tracked injection targets. Returns 1 if a toplevel
  * surface is known, 0 otherwise. */
 int dump_target_info(struct dump_state *ds, struct dump_target *t);
+
+/* Inverted lookup of the client's advertised keymap: returns 1 and
+ * sets evdev/shift (level: 0 plain, 1 shift) when some key+level
+ * produces cp, else 0. */
+int dump_keymap_lookup(struct dump_state *ds, uint32_t cp,
+		       int *evdev, int *shift);
+
+/* Write the target toplevel's committed shm buffer as binary PPM.
+ * Only ARGB8888/XRGB8888 (shm formats 0/1). 0 or -1 with errno. */
+int dump_shot(struct dump_state *ds, const char *path);
 
 #endif

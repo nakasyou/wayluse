@@ -335,13 +335,14 @@ static void conn_free(struct conn *c)
  * Wayland analogue of XSendEvent to a background window.
  *
  *   list                          list injectable conns
- *   type <sel> <text...>          type text (shift-aware, US layout)
+ *   type <sel> <text...>          type text (client keymap, US fallback)
  *   key <sel> <code|name>         press+release an evdev keycode
  *   press <sel> <code|name>       key down only
  *   release <sel> <code|name>     key up only
  *   click <sel> <x> <y> [btn]     pointer click (left/right/middle)
  *   move <sel> <x> <y>            pointer enter+motion at coords
  *   scroll <sel> <x> <y> <dx> <dy>
+ *   shot <sel> <path>             shm screenshot as binary PPM
  *
  * <sel> is a conn id number or a substring of app_id/title.
  * Replies: "ok", "err <msg>", or `list` output ended by "end".
@@ -434,6 +435,17 @@ static int char_keycode(char c, int *shift)
 		return hi_code[p - hi];
 	}
 	return -1;
+}
+
+/* evdev code + shift for a byte of text: the client's advertised
+ * keymap first, the builtin US table when none was seen or the
+ * char is absent from it. */
+static int cp_keycode(struct conn *c, uint8_t b, int *shift)
+{
+	int ev;
+	if (c->ds && dump_keymap_lookup(c->ds, b, &ev, shift))
+		return ev;
+	return char_keycode((char)b, shift);
 }
 
 struct named_key { const char *name; int code; };
@@ -559,16 +571,17 @@ static void ctl_process(struct conn *conns, char *line,
 
 	if (!strcmp(cmd, "list")) {
 		size_t off = 0;
-		for (struct conn *c = conns; c && off < outlen - 220; c = c->next) {
+		for (struct conn *c = conns; c && off < outlen - 240; c = c->next) {
 			if (c->is_ctl || !c->ds)
 				continue;
 			struct dump_target t;
 			dump_target_info(c->ds, &t);
 			off += snprintf(out + off, outlen - off,
-					"conn=%d surface=%u pointer=%u keyboard=%u seatv=%u real_ser=%u popups=%d app_id=\"%s\" title=\"%s\"\n",
+					"conn=%d surface=%u pointer=%u keyboard=%u seatv=%u real_ser=%u popups=%d keymap=%d shotbuf=%u app_id=\"%s\" title=\"%s\"\n",
 					c->id, t.surface, t.pointer,
 					t.keyboard, t.seat_version,
 					t.real_serial, t.npopups,
+					t.nkeymap, t.shotbuf,
 					t.app_id, t.title);
 			for (int i = 0; i < t.npopups; i++)
 				off += snprintf(out + off, outlen - off,
@@ -601,6 +614,8 @@ static void ctl_process(struct conn *conns, char *line,
 
 	struct injbuf in = { .len = 0 };
 	uint32_t now = mstime();
+	uint32_t ksurf = t.npopups ? t.popups[t.npopups - 1].surface
+				   : t.surface;
 
 	if (!strcmp(cmd, "type")) {
 		char *text = strtok_r(NULL, "", &save);
@@ -611,10 +626,10 @@ static void ctl_process(struct conn *conns, char *line,
 		}
 		while (*text == ' ' || *text == '\t')
 			text++;
-		K_ENTER(t.keyboard, inj_serial++, t.surface);
+		K_ENTER(t.keyboard, inj_serial++, ksurf);
 		for (char *p = text; *p && *p != '\n'; p++) {
 			int sh;
-			int code = char_keycode(*p, &sh);
+			int code = cp_keycode(c, (unsigned char)*p, &sh);
 			if (code < 0)
 				continue;
 			if (sh)
@@ -625,7 +640,7 @@ static void ctl_process(struct conn *conns, char *line,
 				K_MODS(t.keyboard, inj_serial++, 0);
 			now += 8;
 		}
-		K_LEAVE(t.keyboard, inj_serial++, t.surface);
+		K_LEAVE(t.keyboard, inj_serial++, ksurf);
 		inject(c, &in);
 		snprintf(out, outlen, "ok\n");
 		return;
@@ -643,12 +658,12 @@ static void ctl_process(struct conn *conns, char *line,
 			snprintf(out, outlen, "err unknown key '%s'\n", ks);
 			return;
 		}
-		K_ENTER(t.keyboard, inj_serial++, t.surface);
+		K_ENTER(t.keyboard, inj_serial++, ksurf);
 		if (strcmp(cmd, "release"))
 			K_KEY(t.keyboard, inj_serial++, now, code, 1);
 		if (strcmp(cmd, "press"))
 			K_KEY(t.keyboard, inj_serial++, now + 4, code, 0);
-		K_LEAVE(t.keyboard, inj_serial++, t.surface);
+		K_LEAVE(t.keyboard, inj_serial++, ksurf);
 		inject(c, &in);
 		snprintf(out, outlen, "ok\n");
 		return;
@@ -716,6 +731,21 @@ static void ctl_process(struct conn *conns, char *line,
 		P_LEAVE(t.pointer, inj_serial++, surf);
 		inject(c, &in);
 		snprintf(out, outlen, "ok\n");
+		return;
+	}
+
+	if (!strcmp(cmd, "shot")) {
+		char *path = strtok_r(NULL, " \t\n", &save);
+		if (!path) {
+			snprintf(out, outlen,
+				 "err usage: shot <sel> <path>\n");
+			return;
+		}
+		if (dump_shot(c->ds, path))
+			snprintf(out, outlen, "err shot: %s\n",
+				 strerror(errno));
+		else
+			snprintf(out, outlen, "ok\n");
 		return;
 	}
 

@@ -9,12 +9,15 @@
 #define _GNU_SOURCE
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "dump.h"
 
@@ -542,6 +545,7 @@ struct objent {
 	char *name;
 	const struct interface_def *def;
 	uint32_t aux;    /* xdg_surface/xdg_toplevel: backing wl_surface */
+	uint32_t aux2;   /* wl_surface: committed wl_buffer id */
 	char *app_id;    /* xdg_toplevel */
 	char *title;     /* xdg_toplevel */
 };
@@ -562,6 +566,30 @@ struct popup_rec {
 	int32_t x, y, w, h;
 };
 
+/* shm pool/buffer bookkeeping for `shot`. Pool fds are dup'd: the
+ * client may close its own and the mapping must stay valid. */
+struct shm_pool {
+	uint32_t id;
+	int fd;
+	uint32_t size;
+};
+
+struct shm_buf {
+	uint32_t id, pool;          /* buffer / owning pool object ids */
+	uint32_t off, w, h, stride; /* placement within the pool */
+	uint32_t fmt;               /* wl_shm_format */
+};
+
+/* One key+level of the client's keymap, inverted for `type`. */
+struct km_ent {
+	uint32_t cp;
+	uint8_t evdev;
+	int8_t shift;
+};
+
+struct km_code { char name[12]; int ev; };
+#define KM_MAXCODES 280
+
 struct dump_state {
 	int conn_id;
 	struct objent *objs;
@@ -575,6 +603,15 @@ struct dump_state {
 	int mark_drop;             /* print marker for dropped req */
 	struct popup_rec popups[8];
 	int npopups;
+	struct shm_pool pools[8];
+	int npools;
+	struct shm_buf bufs[32];
+	int nbufs;
+	struct { uint32_t surf, buf; } pend[16]; /* attach w/o commit */
+	int npend;
+	struct km_ent *km;
+	int nkm, capkm;
+	int last_fd; /* fd consumed by the current message's 'h' arg */
 	int quiet;
 };
 
@@ -621,6 +658,7 @@ static void obj_add(struct dump_state *ds, uint32_t id, const char *name)
 	e->name = strdup(name);
 	e->def = find_def(name);
 	e->aux = 0;
+	e->aux2 = 0;
 	e->app_id = NULL;
 	e->title = NULL;
 }
@@ -658,6 +696,9 @@ void dump_free(struct dump_state *ds)
 	for (int i = 0; i < ds->nobj; i++)
 		free(ds->objs[i].name);
 	free(ds->objs);
+	for (int i = 0; i < ds->npools; i++)
+		close(ds->pools[i].fd);
+	free(ds->km);
 	for (int d = 0; d < 2; d++) {
 		free(ds->pb[d].data);
 		free(ds->pb[d].fds);
@@ -753,10 +794,12 @@ static void dump_args(struct dump_state *ds, struct pbuf *pb,
 		}
 		case 'h':
 			/* fds travel out-of-band; no body word is consumed */
-			if (pb->nused < pb->nfds)
-				dprintf("fd %d", pb->fds[pb->nused++]);
-			else
+			if (pb->nused < pb->nfds) {
+				ds->last_fd = pb->fds[pb->nused++];
+				dprintf("fd %d", ds->last_fd);
+			} else {
 				dprintf("fd??");
+			}
 			break;
 		case 'n': {
 			uint32_t id = le32(p);
@@ -785,6 +828,192 @@ static void dump_args(struct dump_state *ds, struct pbuf *pb,
 
 trunc:
 	dprintf("<malformed>");
+}
+
+/* ---------------- client keymap inversion ----------------
+ *
+ * wl_keyboard.keymap ships the client's xkb keymap as text on an
+ * fd. Parse just enough of it - `<NAME> = N` keycode assignments
+ * (evdev = N - 8) and `key <NAME> { [ s1, s2, ... ] }` symbol lists
+ * - to invert codepoint -> (evdev code, shift level) for `type`.
+ * Levels past 1 would need AltGr and are skipped. */
+
+static const struct { const char *n; uint32_t cp; } ksyms[] = {
+	{ "space", ' ' }, { "exclam", '!' }, { "quotedbl", '"' },
+	{ "numbersign", '#' }, { "dollar", '$' }, { "percent", '%' },
+	{ "ampersand", '&' }, { "apostrophe", '\'' },
+	{ "quoteright", '\'' }, { "parenleft", '(' },
+	{ "parenright", ')' }, { "asterisk", '*' }, { "plus", '+' },
+	{ "comma", ',' }, { "minus", '-' }, { "hyphen", '-' },
+	{ "period", '.' }, { "slash", '/' }, { "colon", ':' },
+	{ "semicolon", ';' }, { "less", '<' }, { "equal", '=' },
+	{ "greater", '>' }, { "question", '?' }, { "at", '@' },
+	{ "bracketleft", '[' }, { "backslash", '\\' },
+	{ "bracketright", ']' }, { "asciicircum", '^' },
+	{ "underscore", '_' }, { "grave", '`' }, { "quoteleft", '`' },
+	{ "braceleft", '{' }, { "braceright", '}' }, { "bar", '|' },
+	{ "asciitilde", '~' }, { "Tab", '\t' }, { "Return", '\n' },
+	{ "Escape", 27 }, { "BackSpace", '\b' }, { "Delete", 127 },
+};
+
+static uint32_t sym_cp(const char *n, size_t len)
+{
+	if (len == 1 && n[0] > ' ' && n[0] < 127)
+		return (uint8_t)n[0]; /* letters/digits: literal name */
+	if (len > 2 && n[0] == '0' && (n[1] == 'x' || n[1] == 'X')) {
+		/* serialized keysym value: Latin-1 keysyms equal their
+		 * codepoint, Unicode keysyms are 0x01000000|cp, and a
+		 * few control keysyms map back to ASCII control. */
+		char tmp[16];
+		if (len >= sizeof(tmp))
+			return 0;
+		memcpy(tmp, n, len);
+		tmp[len] = 0;
+		uint32_t v = (uint32_t)strtoul(tmp, NULL, 0);
+		if (v >= 0x20 && v <= 0xff)
+			return v;
+		if (v >= 0x01000000)
+			return v & 0xffffff;
+		switch (v) {
+		case 0xff08: return '\b';  /* BackSpace */
+		case 0xff09: return '\t';  /* Tab */
+		case 0xff0d: return '\n';  /* Return */
+		case 0xff1b: return 27;    /* Escape */
+		case 0xffff: return 127;   /* Delete */
+		}
+		return 0;
+	}
+	for (size_t i = 0; i < sizeof(ksyms) / sizeof(ksyms[0]); i++)
+		if (strlen(ksyms[i].n) == len &&
+		    !memcmp(ksyms[i].n, n, len))
+			return ksyms[i].cp;
+	return 0;
+}
+
+static void km_line(struct dump_state *ds, char *ln, int sec,
+		    struct km_code *codes, int *ncp)
+{
+	char *lt = strchr(ln, '<'), *gt;
+	if (!lt || !(gt = strchr(lt + 1, '>')) || gt - lt > 12)
+		return;
+	size_t nlen = (size_t)(gt - lt - 1);
+
+	if (sec == 1) { /* `<NAME> = N;` */
+		char *eq = strchr(gt, '=');
+		int n = eq ? atoi(eq + 1) : 0;
+		if (n >= 8 && n < 264 && *ncp < KM_MAXCODES) {
+			snprintf(codes[*ncp].name,
+				 sizeof(codes[*ncp].name),
+				 "%.*s", (int)nlen, lt + 1);
+			codes[*ncp].ev = n - 8;
+			(*ncp)++;
+		}
+		return;
+	}
+
+	char *kw = strstr(ln, "key"); /* `key <NAME> { [ ... ] };` */
+	if (!kw || kw > lt)
+		return;
+	int ev = -1;
+	for (int i = 0; i < *ncp; i++)
+		if (strlen(codes[i].name) == nlen &&
+		    !memcmp(codes[i].name, lt + 1, nlen)) {
+			ev = codes[i].ev;
+			break;
+		}
+	if (ev < 0)
+		return;
+
+	/* first '[' not indexing an identifier (skip `[Group1]`) */
+	char *p = gt, *lb = NULL;
+	while ((p = strchr(p, '[')))
+		if (p == ln ||
+		    (!isalnum((unsigned char)p[-1]) && p[-1] != ']')) {
+			lb = p;
+			break;
+		} else {
+			p++;
+		}
+	char *rb = lb ? strchr(lb, ']') : NULL;
+	if (!rb)
+		return;
+
+	p = lb + 1;
+	for (int lvl = 0; lvl < 2 && p < rb; lvl++) {
+		while (p < rb &&
+		       (isspace((unsigned char)*p) || *p == ','))
+			p++;
+		char *t = p;
+		while (t < rb && !isspace((unsigned char)*t) &&
+		       *t != ',')
+			t++;
+		if (t == p)
+			break;
+		uint32_t cp = sym_cp(p, (size_t)(t - p));
+		if (cp) {
+			if (ds->nkm == ds->capkm) {
+				ds->capkm = ds->capkm * 2 + 96;
+				ds->km = xrealloc(ds->km, ds->capkm *
+						  sizeof(*ds->km));
+			}
+			ds->km[ds->nkm].cp = cp;
+			ds->km[ds->nkm].evdev = (uint8_t)ev;
+			ds->km[ds->nkm].shift = (int8_t)lvl;
+			ds->nkm++;
+		}
+		p = t;
+	}
+}
+
+static void km_parse(struct dump_state *ds, char *txt)
+{
+	struct km_code codes[KM_MAXCODES];
+	int nc = 0, sec = 0; /* 1 = xkb_keycodes, 2 = xkb_symbols */
+
+	free(ds->km);
+	ds->km = NULL;
+	ds->nkm = ds->capkm = 0;
+
+	char *ln = txt;
+	while (ln && *ln) {
+		char *nl = strchr(ln, '\n');
+		if (nl)
+			*nl++ = 0;
+		if (strstr(ln, "xkb_keycodes"))
+			sec = 1;
+		else if (strstr(ln, "xkb_symbols"))
+			sec = 2;
+		else if (strstr(ln, "xkb_"))
+			sec = 0;
+		else if (sec)
+			km_line(ds, ln, sec, codes, &nc);
+		ln = nl;
+	}
+}
+
+/* The keymap fd is owned by the message chunk: read via pread so
+ * the shared file offset is left alone, and never close it. */
+static void km_load(struct dump_state *ds, int fd, uint32_t sz)
+{
+	char *txt = malloc((size_t)sz + 1);
+	if (!txt)
+		return;
+	size_t got = 0;
+	while (got < sz) {
+		ssize_t r = pread(fd, txt + got, sz - got, (off_t)got);
+		if (r <= 0)
+			break;
+		got += (size_t)r;
+	}
+	if (got) {
+		txt[got] = 0;
+		/* some compositors ship NUL-separated lines */
+		for (size_t i = 0; i < got; i++)
+			if (!txt[i])
+				txt[i] = '\n';
+		km_parse(ds, txt);
+	}
+	free(txt);
 }
 
 /* Remove popup records matching an xdg_popup object id or its
@@ -838,6 +1067,7 @@ static void dump_message(struct dump_state *ds, int dir, uint32_t oid,
 		return;
 	}
 
+	ds->last_fd = -1;
 	if (!ds->quiet)
 		printf("%s@%u.%s(", e->name, oid, m->name);
 	dump_args(ds, pb, m, oid, dir, b, blen);
@@ -901,8 +1131,56 @@ static void dump_message(struct dump_state *ds, int dir, uint32_t oid,
 				r->parent = par ? par->aux : 0;
 				r->x = r->y = r->w = r->h = 0;
 			}
+		} else if (!strcmp(m->name, "create_pool") &&
+			   !strcmp(e->name, "wl_shm") && blen >= 8 &&
+			   ds->last_fd >= 0 && ds->npools < 8) {
+			int d = dup(ds->last_fd);
+			if (d >= 0) {
+				struct shm_pool *pl =
+					&ds->pools[ds->npools++];
+				pl->id = le32(b);
+				pl->fd = d;
+				pl->size = le32(b + 4);
+			}
+		} else if (!strcmp(m->name, "create_buffer") &&
+			   !strcmp(e->name, "wl_shm_pool") && blen >= 24 &&
+			   ds->nbufs < 32) {
+			struct shm_buf *bf = &ds->bufs[ds->nbufs++];
+			bf->id = le32(b);
+			bf->pool = oid;
+			bf->off = le32(b + 4);
+			bf->w = le32(b + 8);
+			bf->h = le32(b + 12);
+			bf->stride = le32(b + 16);
+			bf->fmt = le32(b + 20);
+		} else if (!strcmp(m->name, "resize") &&
+			   !strcmp(e->name, "wl_shm_pool")) {
+			for (int i = 0; i < ds->npools; i++)
+				if (ds->pools[i].id == oid)
+					ds->pools[i].size = le32(b);
+		} else if (!strcmp(m->name, "attach") &&
+			   !strcmp(e->name, "wl_surface")) {
+			int i;
+			for (i = 0; i < ds->npend; i++)
+				if (ds->pend[i].surf == oid)
+					break;
+			if (i == ds->npend && ds->npend < 16)
+				ds->pend[ds->npend++].surf = oid;
+			if (i < ds->npend)
+				ds->pend[i].buf = le32(b);
 		}
 	}
+
+	/* wl_surface.commit has no args: the pending attach buffer
+	 * becomes the committed one on the surface's objent. */
+	if (dir == DUMP_REQ && !strcmp(m->name, "commit") &&
+	    !strcmp(e->name, "wl_surface"))
+		for (int i = 0; i < ds->npend; i++)
+			if (ds->pend[i].surf == oid) {
+				e->aux2 = ds->pend[i].buf;
+				ds->pend[i] = ds->pend[--ds->npend];
+				break;
+			}
 
 	/* Real compositor-issued input serials. Grabs/moves/drags are
 	 * validated against the serial of the last press (button down /
@@ -925,6 +1203,15 @@ static void dump_message(struct dump_state *ds, int dir, uint32_t oid,
 			ds->last_press_serial = le32(b);
 	}
 
+	/* wl_keyboard.keymap(format u, fd h, size u): format 1 is the
+	 * xkb keymap text - invert it so `type` follows the client's
+	 * layout instead of assuming US. */
+	if (dir == DUMP_EV && !strcmp(e->name, "wl_keyboard") &&
+	    !strcmp(m->name, "keymap") && blen >= 8 && le32(b) == 1 &&
+	    le32(b + 4) > 0 && le32(b + 4) <= (4u << 20) &&
+	    ds->last_fd >= 0)
+		km_load(ds, ds->last_fd, le32(b + 4));
+
 	/* Popup lifecycle: geometry + dismissal. */
 	if (dir == DUMP_EV && m && !strcmp(e->name, "xdg_popup")) {
 		if (!strcmp(m->name, "configure") && blen >= 16) {
@@ -940,6 +1227,26 @@ static void dump_message(struct dump_state *ds, int dir, uint32_t oid,
 	}
 
 	if (dir == DUMP_REQ && !strcmp(m->name, "destroy")) {
+		if (!strcmp(e->name, "wl_shm_pool")) {
+			for (int i = 0; i < ds->npools; i++)
+				if (ds->pools[i].id == oid) {
+					close(ds->pools[i].fd);
+					ds->pools[i] =
+						ds->pools[--ds->npools];
+					break;
+				}
+			for (int i = 0; i < ds->nbufs; i++)
+				if (ds->bufs[i].pool == oid) {
+					ds->bufs[i] = ds->bufs[--ds->nbufs];
+					i--;
+				}
+		} else if (!strcmp(e->name, "wl_buffer")) {
+			for (int i = 0; i < ds->nbufs; i++)
+				if (ds->bufs[i].id == oid) {
+					ds->bufs[i] = ds->bufs[--ds->nbufs];
+					break;
+				}
+		}
 		popup_del(ds, oid, oid);
 		obj_del(ds, oid);
 	}
@@ -955,10 +1262,14 @@ int dump_target_info(struct dump_state *ds, struct dump_target *t)
 	t->keyboard = ds->last_keyboard;
 	t->seat_version = ds->seat_version;
 	t->real_serial = ds->last_press_serial;
+	t->nkeymap = ds->nkm;
 	for (int i = ds->nobj - 1; i >= 0; i--) {
 		struct objent *e = &ds->objs[i];
 		if (!strcmp(e->name, "xdg_toplevel") && e->aux) {
 			t->surface = e->aux;
+			struct objent *se = obj_find(ds, e->aux);
+			if (se)
+				t->shotbuf = se->aux2;
 			if (e->app_id)
 				snprintf(t->app_id, sizeof(t->app_id),
 					 "%s", e->app_id);
@@ -984,6 +1295,81 @@ void dump_set_injecting(struct dump_state *ds, int on)
 {
 	if (ds)
 		ds->injecting = on;
+}
+
+int dump_keymap_lookup(struct dump_state *ds, uint32_t cp,
+		       int *evdev, int *shift)
+{
+	for (int i = 0; i < ds->nkm; i++)
+		if (ds->km[i].cp == cp) {
+			*evdev = ds->km[i].evdev;
+			*shift = ds->km[i].shift;
+			return 1;
+		}
+	return 0;
+}
+
+int dump_shot(struct dump_state *ds, const char *path)
+{
+	uint32_t surf = 0;
+	for (int i = ds->nobj - 1; i >= 0; i--)
+		if (!strcmp(ds->objs[i].name, "xdg_toplevel") &&
+		    ds->objs[i].aux) {
+			surf = ds->objs[i].aux;
+			break;
+		}
+	struct objent *se = surf ? obj_find(ds, surf) : NULL;
+	if (!se || !se->aux2) {
+		errno = ENODEV; /* no toplevel or no committed buffer */
+		return -1;
+	}
+	struct shm_buf *b = NULL;
+	struct shm_pool *pl = NULL;
+	for (int i = 0; i < ds->nbufs; i++)
+		if (ds->bufs[i].id == se->aux2) {
+			b = &ds->bufs[i];
+			break;
+		}
+	if (b)
+		for (int i = 0; i < ds->npools; i++)
+			if (ds->pools[i].id == b->pool) {
+				pl = &ds->pools[i];
+				break;
+			}
+	if (!b || !pl || (b->fmt != 0 && b->fmt != 1) || !b->w || !b->h ||
+	    (uint64_t)b->off + (uint64_t)b->stride * (b->h - 1) +
+	    (uint64_t)b->w * 4 > pl->size) {
+		errno = EINVAL; /* not shm-backed, or unsupported format */
+		return -1;
+	}
+	uint8_t *m = mmap(NULL, pl->size, PROT_READ, MAP_SHARED,
+			  pl->fd, 0);
+	if (m == MAP_FAILED)
+		return -1;
+	FILE *f = fopen(path, "wb");
+	if (!f) {
+		int e = errno;
+		munmap(m, pl->size);
+		errno = e;
+		return -1;
+	}
+	fprintf(f, "P6\n%u %u\n255\n", b->w, b->h);
+	for (uint32_t y = 0; y < b->h; y++) {
+		const uint8_t *row = m + b->off + (size_t)y * b->stride;
+		for (uint32_t x = 0; x < b->w; x++) {
+			uint32_t px = le32(row + x * 4);
+			uint8_t rgb[3] = { px >> 16, px >> 8, px };
+			fwrite(rgb, 1, 3, f);
+		}
+	}
+	int bad = ferror(f) | (fclose(f) != 0);
+	int e = errno;
+	munmap(m, pl->size);
+	if (bad) {
+		errno = e ? e : EIO;
+		return -1;
+	}
+	return 0;
 }
 
 /* Requests whose serial argument the compositor validates. off =
@@ -1167,7 +1553,7 @@ void dump_feed(struct dump_state *ds, int dir, const uint8_t *data,
 	memcpy(pb->data + pb->len, data, len);
 	pb->len += len;
 
-	if (!ds->quiet) {
+	if (nfds) {
 		if (nfds > pb->fdcap - pb->nfds) {
 			pb->fdcap = (pb->fdcap + nfds) * 2 + 16;
 			pb->fds = xrealloc(pb->fds, pb->fdcap * sizeof(int));

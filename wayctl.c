@@ -4,7 +4,7 @@
  * Commands (see wayluse.c):
  *   list | type <sel> <text...> | key|press|release <sel> <key>
  *   click <sel> <x> <y> [btn] | move <sel> <x> <y>
- *   scroll <sel> <x> <y> <dx> <dy>
+ *   scroll <sel> <x> <y> <dx> <dy> | shot <sel> <path>
  *
  * <sel>: conn id or app_id/title substring.
  *
@@ -45,6 +45,7 @@ int main(int argc, char **argv)
 			"  click <sel> <x> <y> [btn]     pointer click\n"
 			"  move <sel> <x> <y>            pointer move\n"
 			"  scroll <sel> <x> <y> <dx> <dy>\n"
+			"  shot <sel> <path>             screenshot to PPM\n"
 			"<sel>: conn id or app_id/title substring\n");
 		return 2;
 	}
