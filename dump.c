@@ -380,7 +380,7 @@ static const struct method zwp_linux_dmabuf_feedback_req[] = {
 };
 static const struct method zwp_linux_dmabuf_feedback_ev[] = {
 	M("done", "", NULL),
-	M("format_table", "ha", NULL),
+	M("format_table", "hu", NULL),
 	M("main_device", "a", NULL),
 	M("tranche_done", "", NULL),
 	M("tranche_target_device", "a", NULL),
