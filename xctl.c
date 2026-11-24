@@ -10,6 +10,7 @@
  *   key|press|release <win> <key> keycode number, keysym name, or char
  *   click <win> <x> <y> [btn]     button click at window coords
  *   move <win> <x> <y>            motion + enter at coords
+ *   scroll <win> <x> <y> <dx> <dy>  wheel scroll at window coords
  *
  * <win>: window id (0x.. or decimal) or case-insensitive substring of
  *        WM_CLASS/WM_NAME.
@@ -339,6 +340,25 @@ static void key_stroke(uint32_t win, uint8_t kc, int down, int up,
 			state);
 }
 
+/* Emit |delta|/15 (min 1) button press+release pairs for one scroll
+ * axis: the wheel "clicks" X clients count. neg/pos_btn map the delta
+ * sign to button numbers (4/5 vertical, 6/7 horizontal). */
+static void scroll_axis(uint32_t win, int x, int y, int delta,
+			uint8_t neg_btn, uint8_t pos_btn)
+{
+	if (!delta)
+		return;
+	uint8_t btn = delta > 0 ? pos_btn : neg_btn;
+	int n = abs(delta) / 15;
+	if (n < 1)
+		n = 1;
+	for (int k = 0; k < n; k++) {
+		send_ev(win, EV_BTNPRESS, btn, MASK_BTNPRESS, x, y, 0);
+		send_ev(win, EV_BTNRELEASE, btn, MASK_BTNRELEASE,
+			x, y, 0);
+	}
+}
+
 static uint32_t resolve_win(const char *sel)
 {
 	if (isdigit((unsigned char)sel[0]) ||
@@ -428,6 +448,7 @@ int main(int argc, char **argv)
 			"  key|press|release <win> <key> key (code/name/char)\n"
 			"  click <win> <x> <y> [btn]     button click\n"
 			"  move <win> <x> <y>            pointer move\n"
+			"  scroll <win> <x> <y> <dx> <dy>  wheel scroll\n"
 			"<win>: window id or class/name substring\n");
 		return 2;
 	}
@@ -584,6 +605,20 @@ int main(int argc, char **argv)
 			send_ev(win, EV_BTNRELEASE, btn, MASK_BTNRELEASE,
 				x, y, 0);
 		}
+		send_ev(win, EV_LEAVE, 3, MASK_LEAVE, x, y, 0);
+		return 0;
+	}
+
+	if (!strcmp(cmd, "scroll")) {
+		if (i + 5 >= argc) {
+			fprintf(stderr, "xctl: %s needs x y dx dy\n", cmd);
+			return 2;
+		}
+		int x = atoi(argv[i + 2]), y = atoi(argv[i + 3]);
+		int dx = atoi(argv[i + 4]), dy = atoi(argv[i + 5]);
+		send_ev(win, EV_ENTER, 0, MASK_ENTER, x, y, 0);
+		scroll_axis(win, x, y, dy, 4, 5);
+		scroll_axis(win, x, y, dx, 6, 7);
 		send_ev(win, EV_LEAVE, 3, MASK_LEAVE, x, y, 0);
 		return 0;
 	}
