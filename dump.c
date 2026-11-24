@@ -541,6 +541,9 @@ struct objent {
 	uint32_t id;
 	char *name;
 	const struct interface_def *def;
+	uint32_t aux;    /* xdg_surface/xdg_toplevel: backing wl_surface */
+	char *app_id;    /* xdg_toplevel */
+	char *title;     /* xdg_toplevel */
 };
 
 struct pbuf {
@@ -556,6 +559,9 @@ struct dump_state {
 	struct objent *objs;
 	int nobj, capobj;
 	struct pbuf pb[2];
+	uint32_t last_pointer, last_keyboard;
+	uint32_t seat_version;
+	int quiet;
 };
 
 static double t0;
@@ -598,6 +604,9 @@ static void obj_add(struct dump_state *ds, uint32_t id, const char *name)
 	}
 	e->name = strdup(name);
 	e->def = find_def(name);
+	e->aux = 0;
+	e->app_id = NULL;
+	e->title = NULL;
 }
 
 static void obj_del(struct dump_state *ds, uint32_t id)
@@ -605,13 +614,15 @@ static void obj_del(struct dump_state *ds, uint32_t id)
 	for (int i = 0; i < ds->nobj; i++) {
 		if (ds->objs[i].id == id) {
 			free(ds->objs[i].name);
+			free(ds->objs[i].app_id);
+			free(ds->objs[i].title);
 			ds->objs[i] = ds->objs[--ds->nobj];
 			return;
 		}
 	}
 }
 
-struct dump_state *dump_new(int conn_id)
+struct dump_state *dump_new(int conn_id, int quiet)
 {
 	struct dump_state *ds = calloc(1, sizeof(*ds));
 	if (!ds) {
@@ -619,6 +630,7 @@ struct dump_state *dump_new(int conn_id)
 		exit(1);
 	}
 	ds->conn_id = conn_id;
+	ds->quiet = quiet;
 	obj_add(ds, 1, "wl_display");
 	return ds;
 }
@@ -659,6 +671,10 @@ static void print_obj(struct dump_state *ds, uint32_t id)
 		printf("#%u", id);
 }
 
+/* Print only when not quiet; decoding side effects (obj_add, fd
+ * consumption) must still run in quiet mode. */
+#define dprintf(...) do { if (!ds->quiet) printf(__VA_ARGS__); } while (0)
+
 /* Decode and print args of one message body per its signature. */
 static void dump_args(struct dump_state *ds, struct pbuf *pb,
 		      const struct method *m, uint32_t oid, int dir,
@@ -672,7 +688,7 @@ static void dump_args(struct dump_state *ds, struct pbuf *pb,
 		if (isdigit((unsigned char)*s))
 			continue;
 		if (!first)
-			printf(", ");
+			dprintf(", ");
 		first = 0;
 		char c = *s;
 		if ((c == 'i' || c == 'u' || c == 'f' || c == 'o' ||
@@ -680,15 +696,15 @@ static void dump_args(struct dump_state *ds, struct pbuf *pb,
 			goto trunc;
 		switch (c) {
 		case 'i':
-			printf("%d", (int32_t)le32(p));
+			dprintf("%d", (int32_t)le32(p));
 			p += 4;
 			break;
 		case 'u':
-			printf("%u", le32(p));
+			dprintf("%u", le32(p));
 			p += 4;
 			break;
 		case 'f':
-			printf("%g", (int32_t)le32(p) / 256.0);
+			dprintf("%g", (int32_t)le32(p) / 256.0);
 			p += 4;
 			break;
 		case 's': {
@@ -698,13 +714,14 @@ static void dump_args(struct dump_state *ds, struct pbuf *pb,
 			p += 4;
 			if (l == 0 || (uint32_t)(end - p) < l)
 				goto trunc;
-			printf("\"%.*s\"", (int)(l - 1), (const char *)p);
+			dprintf("\"%.*s\"", (int)(l - 1), (const char *)p);
 			last_str = (const char *)p;
 			p += (l + 3) & ~3u;
 			break;
 		}
 		case 'o':
-			print_obj(ds, le32(p));
+			if (!ds->quiet)
+				print_obj(ds, le32(p));
 			p += 4;
 			break;
 		case 'a': {
@@ -712,7 +729,7 @@ static void dump_args(struct dump_state *ds, struct pbuf *pb,
 				goto trunc;
 			uint32_t l = le32(p);
 			p += 4;
-			printf("array[%uB]", l);
+			dprintf("array[%uB]", l);
 			if ((uint32_t)(end - p) < l)
 				goto trunc;
 			p += (l + 3) & ~3u;
@@ -721,27 +738,27 @@ static void dump_args(struct dump_state *ds, struct pbuf *pb,
 		case 'h':
 			/* fds travel out-of-band; no body word is consumed */
 			if (pb->nused < pb->nfds)
-				printf("fd %d", pb->fds[pb->nused++]);
+				dprintf("fd %d", pb->fds[pb->nused++]);
 			else
-				printf("fd??");
+				dprintf("fd??");
 			break;
 		case 'n': {
 			uint32_t id = le32(p);
 			p += 4;
 			const char *ni = m->new_iface ? m->new_iface : "?";
-			printf("new id %s@%u", ni, id);
+			dprintf("new id %s@%u", ni, id);
 			obj_add(ds, id, ni);
 			break;
 		}
 		case 'N': {
 			uint32_t id = le32(p);
 			p += 4;
-			printf("new id %s@%u", last_str, id);
+			dprintf("new id %s@%u", last_str, id);
 			obj_add(ds, id, last_str);
 			break;
 		}
 		default:
-			printf("0x%08x", le32(p));
+			dprintf("0x%08x", le32(p));
 			p += 4;
 			break;
 		}
@@ -751,7 +768,7 @@ static void dump_args(struct dump_state *ds, struct pbuf *pb,
 	return;
 
 trunc:
-	printf("<malformed>");
+	dprintf("<malformed>");
 }
 
 static void dump_message(struct dump_state *ds, int dir, uint32_t oid,
@@ -760,13 +777,16 @@ static void dump_message(struct dump_state *ds, int dir, uint32_t oid,
 	struct pbuf *pb = &ds->pb[dir];
 	struct objent *e = obj_find(ds, oid);
 
-	printf("[%10.3f] [c%d] %s", now_ms(), ds->conn_id,
-	       dir == DUMP_EV ? " -> " : "    ");
+	if (!ds->quiet)
+		printf("[%10.3f] [c%d] %s", now_ms(), ds->conn_id,
+		       dir == DUMP_EV ? " -> " : "    ");
 
 	if (!e) {
-		printf("#%u %s#%u len=%u\n", oid,
-		       dir == DUMP_EV ? "ev" : "req", op, blen);
-		fflush(stdout);
+		if (!ds->quiet) {
+			printf("#%u %s#%u len=%u\n", oid,
+			       dir == DUMP_EV ? "ev" : "req", op, blen);
+			fflush(stdout);
+		}
 		return;
 	}
 
@@ -776,27 +796,97 @@ static void dump_message(struct dump_state *ds, int dir, uint32_t oid,
 	const struct method *m = op < n ? &tab[op] : NULL;
 
 	if (!m) {
-		printf("%s@%u.%s#%u len=%u [", e->name, oid,
-		       dir == DUMP_EV ? "ev" : "req", op, blen);
-		for (uint32_t i = 0; i + 4 <= blen; i += 4)
-			printf("%s%08x", i ? " " : "", le32(b + i));
-		if (blen % 4)
-			printf("%s+%uB", blen ? " " : "", blen % 4);
-		printf("]\n");
-		fflush(stdout);
+		if (!ds->quiet) {
+			printf("%s@%u.%s#%u len=%u [", e->name, oid,
+			       dir == DUMP_EV ? "ev" : "req", op, blen);
+			for (uint32_t i = 0; i + 4 <= blen; i += 4)
+				printf("%s%08x", i ? " " : "", le32(b + i));
+			if (blen % 4)
+				printf("%s+%uB", blen ? " " : "", blen % 4);
+			printf("]\n");
+			fflush(stdout);
+		}
 		return;
 	}
 
-	printf("%s@%u.%s(", e->name, oid, m->name);
+	if (!ds->quiet)
+		printf("%s@%u.%s(", e->name, oid, m->name);
 	dump_args(ds, pb, m, oid, dir, b, blen);
-	printf(")\n");
-	fflush(stdout);
+	if (!ds->quiet) {
+		printf(")\n");
+		fflush(stdout);
+	}
+
+	/* Track injection targets: input device objects and the
+	 * xdg_surface -> wl_surface -> xdg_toplevel chain. */
+	if (dir == DUMP_REQ && blen >= 4) {
+		if (!strcmp(m->name, "bind") &&
+		    !strcmp(e->name, "wl_registry") && blen >= 16) {
+			/* bind(name u, iface s, version u, new_id N):
+			 * remember wl_seat's bound version for event
+			 * availability (frame/axis_discrete need v5). */
+			uint32_t il = le32(b + 4);
+			size_t voff = 8 + ((il + 3) & ~3u);
+			if (il && il < 128 && voff + 4 <= blen &&
+			    !strncmp((const char *)b + 8, "wl_seat", il - 1))
+				ds->seat_version = le32(b + voff);
+		} else if (!strcmp(m->name, "get_pointer") &&
+			   !strcmp(e->name, "wl_seat"))
+			ds->last_pointer = le32(b);
+		else if (!strcmp(m->name, "get_keyboard") &&
+			 !strcmp(e->name, "wl_seat"))
+			ds->last_keyboard = le32(b);
+		else if (!strcmp(m->name, "get_xdg_surface") &&
+			 !strcmp(e->name, "xdg_wm_base") && blen >= 8) {
+			struct objent *xs = obj_find(ds, le32(b));
+			if (xs)
+				xs->aux = le32(b + 4);
+		} else if (!strcmp(m->name, "get_toplevel") &&
+			   !strcmp(e->name, "xdg_surface")) {
+			struct objent *tl = obj_find(ds, le32(b));
+			struct objent *xs = obj_find(ds, oid);
+			if (tl && xs)
+				tl->aux = xs->aux;
+		} else if (!strcmp(e->name, "xdg_toplevel") &&
+			   (!strcmp(m->name, "set_app_id") ||
+			    !strcmp(m->name, "set_title")) && blen >= 8) {
+			uint32_t sl = le32(b);
+			if (sl > 0 && sl < 1024 && sl <= blen - 4) {
+				char **dst = !strcmp(m->name, "set_app_id")
+					? &e->app_id : &e->title;
+				free(*dst);
+				*dst = strndup((const char *)b + 4, sl - 1);
+			}
+		}
+	}
 
 	if (dir == DUMP_REQ && !strcmp(m->name, "destroy"))
 		obj_del(ds, oid);
 	if (dir == DUMP_EV && !strcmp(e->name, "wl_display") &&
 	    op == 1 && blen >= 4)
 		obj_del(ds, le32(b)); /* wl_display.delete_id */
+}
+
+int dump_target_info(struct dump_state *ds, struct dump_target *t)
+{
+	memset(t, 0, sizeof(*t));
+	t->pointer = ds->last_pointer;
+	t->keyboard = ds->last_keyboard;
+	t->seat_version = ds->seat_version;
+	for (int i = ds->nobj - 1; i >= 0; i--) {
+		struct objent *e = &ds->objs[i];
+		if (!strcmp(e->name, "xdg_toplevel") && e->aux) {
+			t->surface = e->aux;
+			if (e->app_id)
+				snprintf(t->app_id, sizeof(t->app_id),
+					 "%s", e->app_id);
+			if (e->title)
+				snprintf(t->title, sizeof(t->title),
+					 "%s", e->title);
+			break;
+		}
+	}
+	return t->surface != 0;
 }
 
 /* ---------------- feed ---------------- */
@@ -823,12 +913,14 @@ void dump_feed(struct dump_state *ds, int dir, const uint8_t *data,
 	memcpy(pb->data + pb->len, data, len);
 	pb->len += len;
 
-	if (nfds > pb->fdcap - pb->nfds) {
-		pb->fdcap = (pb->fdcap + nfds) * 2 + 16;
-		pb->fds = xrealloc(pb->fds, pb->fdcap * sizeof(int));
+	if (!ds->quiet) {
+		if (nfds > pb->fdcap - pb->nfds) {
+			pb->fdcap = (pb->fdcap + nfds) * 2 + 16;
+			pb->fds = xrealloc(pb->fds, pb->fdcap * sizeof(int));
+		}
+		memcpy(pb->fds + pb->nfds, fds, nfds * sizeof(int));
+		pb->nfds += nfds;
 	}
-	memcpy(pb->fds + pb->nfds, fds, nfds * sizeof(int));
-	pb->nfds += nfds;
 
 	if (pb->broken) {
 		pb->len = 0;
@@ -845,10 +937,11 @@ void dump_feed(struct dump_state *ds, int dir, const uint8_t *data,
 		uint32_t sz = (uint32_t)pb->data[off + 6] |
 			      (uint32_t)pb->data[off + 7] << 8;
 		if (sz < 8 || sz > (1u << 22)) {
-			printf("[%10.3f] [c%d] %s !! desync: bad size %u, "
-			       "dump disabled for this direction\n",
-			       now_ms(), ds->conn_id,
-			       dir == DUMP_EV ? " -> " : "    ", sz);
+			if (!ds->quiet)
+				printf("[%10.3f] [c%d] %s !! desync: bad size %u, "
+				       "dump disabled for this direction\n",
+				       now_ms(), ds->conn_id,
+				       dir == DUMP_EV ? " -> " : "    ", sz);
 			pb->broken = true;
 			break;
 		}

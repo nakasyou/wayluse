@@ -11,6 +11,7 @@
 
 #define _GNU_SOURCE
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -27,6 +28,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "dump.h"
@@ -59,6 +61,7 @@ struct conn {
 	bool c_eof, u_eof;   /* that side's read reached EOF */
 	bool up_shut, cl_shut; /* shutdown(SHUT_WR) already sent */
 	bool dead;
+	bool is_ctl;
 	int id;
 	struct dump_state *ds;
 	struct x11_state *xs;
@@ -290,10 +293,347 @@ static void conn_free(struct conn *c)
 	dump_free(c->ds);
 	x11_free(c->xs);
 	close(c->cfd);
-	close(c->ufd);
+	if (c->ufd >= 0)
+		close(c->ufd);
 	queue_free(&c->to_up);
 	queue_free(&c->to_cl);
 	free(c);
+}
+
+/* ---------------- control socket + event injection ----------------
+ *
+ * wayluse also listens on <socket>.ctl (e.g. wayluse.ctl), a
+ * line-protocol command socket. Commands inject forged
+ * compositor->client events into a proxied connection, so the app
+ * processes input without the compositor focus ever moving - the
+ * Wayland analogue of XSendEvent to a background window.
+ *
+ *   list                          list injectable conns
+ *   type <sel> <text...>          type text (shift-aware, US layout)
+ *   key <sel> <code|name>         press+release an evdev keycode
+ *   press <sel> <code|name>       key down only
+ *   release <sel> <code|name>     key up only
+ *   click <sel> <x> <y> [btn]     pointer click (left/right/middle)
+ *   move <sel> <x> <y>            pointer enter+motion at coords
+ *   scroll <sel> <x> <y> <dx> <dy>
+ *
+ * <sel> is a conn id number or a substring of app_id/title.
+ * Replies: "ok", "err <msg>", or `list` output ended by "end".
+ */
+
+static uint32_t inj_serial = 1;
+
+static uint32_t mstime(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+
+struct injbuf {
+	uint8_t data[CHUNK_SIZE];
+	size_t len;
+};
+
+static void inj_ev(struct injbuf *in, uint32_t oid, uint16_t op,
+		   const uint32_t *args, int nargs)
+{
+	uint16_t l = 8 + (uint16_t)nargs * 4;
+	if (in->len + l > sizeof(in->data))
+		return;
+	uint8_t *p = in->data + in->len;
+	memcpy(p, &oid, 4);
+	memcpy(p + 4, &op, 2);
+	memcpy(p + 6, &l, 2);
+	if (nargs)
+		memcpy(p + 8, args, (size_t)nargs * 4);
+	in->len += l;
+}
+
+#define INJ(in, oid, op, ...)                                          \
+	do {                                                           \
+		uint32_t a_[] = { __VA_ARGS__ };                       \
+		inj_ev(in, oid, op, a_, (int)(sizeof(a_) / 4));          \
+	} while (0)
+
+/* wl_pointer events */
+#define P_ENTER(ptr, ser, surf, x, y) \
+	INJ(&in, ptr, 0, ser, surf, (uint32_t)(x) * 256, (uint32_t)(y) * 256)
+#define P_LEAVE(ptr, ser, surf) INJ(&in, ptr, 1, ser, surf)
+#define P_MOTION(ptr, t, x, y) \
+	INJ(&in, ptr, 2, t, (uint32_t)(x) * 256, (uint32_t)(y) * 256)
+#define P_BUTTON(ptr, ser, t, btn, st) INJ(&in, ptr, 3, ser, t, btn, st)
+#define P_AXIS(ptr, t, ax, v) INJ(&in, ptr, 4, t, ax, (uint32_t)(v) * 256)
+#define P_DISCRETE(ptr, ax, n) INJ(&in, ptr, 8, ax, (uint32_t)(int32_t)(n))
+
+/* wl_keyboard events */
+#define K_ENTER(kb, ser, surf) INJ(&in, kb, 1, ser, surf, 0)
+#define K_LEAVE(kb, ser, surf) INJ(&in, kb, 2, ser, surf)
+#define K_KEY(kb, ser, t, key, st) INJ(&in, kb, 3, ser, t, key, st)
+#define K_MODS(kb, ser, dep) INJ(&in, kb, 4, ser, dep, 0, 0, 0)
+
+static void inj_frame(struct injbuf *in, uint32_t ptr)
+{
+	inj_ev(in, ptr, 5, NULL, 0);
+}
+
+/* evdev code + shift flag for printable ASCII (US layout) */
+static int char_keycode(char c, int *shift)
+{
+	static const char lo[] =
+		"abcdefghijklmnopqrstuvwxyz1234567890-=[]\\;',./`";
+	static const int lo_code[] = {
+		30,48,46,32,18,33,34,35,23,36,37,38,50,49,24,25,16,19,
+		31,20,22,47,17,45,21,44, 2,3,4,5,6,7,8,9,10,11,12,13,
+		26,27,43,39,40,51,52,53,41,
+	};
+	static const char hi[] = "!@#$%^&*()_+{}|:\"<>?~";
+	static const int hi_code[] = {
+		2,3,4,5,6,7,8,9,10,11,12,13,26,27,43,39,40,51,52,53,41,
+	};
+	if (c == ' ') { *shift = 0; return 57; }
+	if (c == '\n' || c == '\r') { *shift = 0; return 28; }
+	if (c == '\t') { *shift = 0; return 15; }
+	const char *p;
+	if ((p = strchr(lo, c))) {
+		*shift = 0;
+		return lo_code[p - lo];
+	}
+	if (c >= 'A' && c <= 'Z') {
+		*shift = 1;
+		return lo_code[c - 'A'];
+	}
+	if ((p = strchr(hi, c))) {
+		*shift = 1;
+		return hi_code[p - hi];
+	}
+	return -1;
+}
+
+struct named_key { const char *name; int code; };
+static const struct named_key key_names[] = {
+	{ "esc", 1 }, { "enter", 28 }, { "tab", 15 }, { "space", 57 },
+	{ "backspace", 14 }, { "delete", 111 }, { "insert", 110 },
+	{ "home", 102 }, { "end", 107 }, { "pgup", 104 }, { "pgdn", 109 },
+	{ "left", 105 }, { "right", 106 }, { "up", 103 }, { "down", 108 },
+	{ "shift", 42 }, { "ctrl", 29 }, { "alt", 56 }, { "super", 125 },
+	{ "f1", 59 }, { "f2", 60 }, { "f3", 61 }, { "f4", 62 },
+	{ "f5", 63 }, { "f6", 64 }, { "f7", 65 }, { "f8", 66 },
+	{ "f9", 67 }, { "f10", 68 }, { "f11", 87 }, { "f12", 88 },
+	{ NULL, 0 },
+};
+
+static int parse_keycode(const char *s)
+{
+	if (isdigit((unsigned char)s[0]))
+		return atoi(s);
+	for (int i = 0; key_names[i].name; i++)
+		if (!strcasecmp(s, key_names[i].name))
+			return key_names[i].code;
+	if (strlen(s) == 1) {
+		int sh;
+		return char_keycode(tolower((unsigned char)s[0]), &sh);
+	}
+	return -1;
+}
+
+/* Find a proxied conn by id or app_id/title substring. */
+static struct conn *find_conn(struct conn *conns, const char *sel,
+			      struct dump_target *t)
+{
+	int numeric = isdigit((unsigned char)sel[0]);
+	int id = atoi(sel);
+	for (struct conn *c = conns; c; c = c->next) {
+		if (c->is_ctl || !c->ds)
+			continue;
+		if (numeric && c->id == id) {
+			dump_target_info(c->ds, t);
+			return c;
+		}
+		if (!numeric) {
+			struct dump_target tt;
+			dump_target_info(c->ds, &tt);
+			if ((tt.app_id[0] && strcasestr(tt.app_id, sel)) ||
+			    (tt.title[0] && strcasestr(tt.title, sel))) {
+				*t = tt;
+				return c;
+			}
+		}
+	}
+	return NULL;
+}
+
+/* Queue the forged batch to a conn's client-facing queue. */
+static void inject(struct conn *c, struct injbuf *in)
+{
+	struct chunk *ck = calloc(1, sizeof(*ck));
+	if (!ck)
+		die("malloc");
+	ck->len = in->len;
+	memcpy(ck->data, in->data, in->len);
+	queue_push(&c->to_cl, ck);
+	if (c->ds) /* also decode forged events into the dump */
+		dump_feed(c->ds, DUMP_EV, ck->data, ck->len, NULL, 0);
+}
+
+/* Process one ctl command line; writes reply into out (NUL-terminated). */
+static void ctl_process(struct conn *conns, char *line,
+			char *out, size_t outlen)
+{
+	char *save = NULL;
+	char *cmd = strtok_r(line, " \t\n", &save);
+	if (!cmd) {
+		snprintf(out, outlen, "err empty\n");
+		return;
+	}
+
+	if (!strcmp(cmd, "list")) {
+		size_t off = 0;
+		for (struct conn *c = conns; c && off < outlen - 220; c = c->next) {
+			if (c->is_ctl || !c->ds)
+				continue;
+			struct dump_target t;
+			dump_target_info(c->ds, &t);
+			off += snprintf(out + off, outlen - off,
+					"conn=%d surface=%u pointer=%u keyboard=%u seatv=%u app_id=\"%s\" title=\"%s\"\n",
+					c->id, t.surface, t.pointer,
+					t.keyboard, t.seat_version,
+					t.app_id, t.title);
+		}
+		snprintf(out + off, outlen - off, "end\n");
+		return;
+	}
+
+	char *sel = strtok_r(NULL, " \t\n", &save);
+	if (!sel) {
+		snprintf(out, outlen, "err usage: %s <sel> ...\n", cmd);
+		return;
+	}
+	struct dump_target t;
+	struct conn *c = find_conn(conns, sel, &t);
+	if (!c) {
+		snprintf(out, outlen, "err no conn matching '%s'\n", sel);
+		return;
+	}
+	if (!t.surface) {
+		snprintf(out, outlen, "err conn %d has no toplevel yet\n",
+			 c->id);
+		return;
+	}
+
+	struct injbuf in = { .len = 0 };
+	uint32_t now = mstime();
+
+	if (!strcmp(cmd, "type")) {
+		char *text = strtok_r(NULL, "", &save);
+		if (!text || !t.keyboard) {
+			snprintf(out, outlen,
+				 "err type needs text and a wl_keyboard\n");
+			return;
+		}
+		while (*text == ' ' || *text == '\t')
+			text++;
+		K_ENTER(t.keyboard, inj_serial++, t.surface);
+		for (char *p = text; *p && *p != '\n'; p++) {
+			int sh;
+			int code = char_keycode(*p, &sh);
+			if (code < 0)
+				continue;
+			if (sh)
+				K_MODS(t.keyboard, inj_serial++, 1);
+			K_KEY(t.keyboard, inj_serial++, now, code, 1);
+			K_KEY(t.keyboard, inj_serial++, now + 4, code, 0);
+			if (sh)
+				K_MODS(t.keyboard, inj_serial++, 0);
+			now += 8;
+		}
+		K_LEAVE(t.keyboard, inj_serial++, t.surface);
+		inject(c, &in);
+		snprintf(out, outlen, "ok\n");
+		return;
+	}
+
+	if (!strcmp(cmd, "key") || !strcmp(cmd, "press") ||
+	    !strcmp(cmd, "release")) {
+		char *ks = strtok_r(NULL, " \t\n", &save);
+		if (!ks || !t.keyboard) {
+			snprintf(out, outlen, "err %s needs a keycode/name and a wl_keyboard\n", cmd);
+			return;
+		}
+		int code = parse_keycode(ks);
+		if (code < 0) {
+			snprintf(out, outlen, "err unknown key '%s'\n", ks);
+			return;
+		}
+		K_ENTER(t.keyboard, inj_serial++, t.surface);
+		if (strcmp(cmd, "release"))
+			K_KEY(t.keyboard, inj_serial++, now, code, 1);
+		if (strcmp(cmd, "press"))
+			K_KEY(t.keyboard, inj_serial++, now + 4, code, 0);
+		K_LEAVE(t.keyboard, inj_serial++, t.surface);
+		inject(c, &in);
+		snprintf(out, outlen, "ok\n");
+		return;
+	}
+
+	if (!strcmp(cmd, "click") || !strcmp(cmd, "move")) {
+		char *xs = strtok_r(NULL, " \t\n", &save);
+		char *ys = strtok_r(NULL, " \t\n", &save);
+		char *bs = strtok_r(NULL, " \t\n", &save);
+		if (!xs || !ys || !t.pointer) {
+			snprintf(out, outlen,
+				 "err %s needs x y and a wl_pointer\n", cmd);
+			return;
+		}
+		int x = atoi(xs), y = atoi(ys);
+		P_ENTER(t.pointer, inj_serial++, t.surface, x, y);
+		P_MOTION(t.pointer, now, x, y);
+		if (!strcmp(cmd, "click")) {
+			uint32_t btn = 0x110; /* BTN_LEFT */
+			if (bs) {
+				if (!strcasecmp(bs, "right")) btn = 0x111;
+				else if (!strcasecmp(bs, "middle")) btn = 0x112;
+				else btn = atoi(bs);
+			}
+			P_BUTTON(t.pointer, inj_serial++, now, btn, 1);
+			P_BUTTON(t.pointer, inj_serial++, now + 30, btn, 0);
+		}
+		inj_frame(&in, t.pointer);
+		P_LEAVE(t.pointer, inj_serial++, t.surface);
+		inject(c, &in);
+		snprintf(out, outlen, "ok\n");
+		return;
+	}
+
+	if (!strcmp(cmd, "scroll")) {
+		char *xs = strtok_r(NULL, " \t\n", &save);
+		char *ys = strtok_r(NULL, " \t\n", &save);
+		char *dxs = strtok_r(NULL, " \t\n", &save);
+		char *dys = strtok_r(NULL, " \t\n", &save);
+		if (!xs || !ys || !dxs || !dys || !t.pointer) {
+			snprintf(out, outlen,
+				 "err scroll needs x y dx dy and a wl_pointer\n");
+			return;
+		}
+		int x = atoi(xs), y = atoi(ys);
+		int dx = atoi(dxs), dy = atoi(dys);
+		P_ENTER(t.pointer, inj_serial++, t.surface, x, y);
+		if (dx) {
+			P_DISCRETE(t.pointer, 1, dx / 15);
+			P_AXIS(t.pointer, now, 1, dx);
+		}
+		if (dy) {
+			P_DISCRETE(t.pointer, 0, dy / 15);
+			P_AXIS(t.pointer, now, 0, dy);
+		}
+		inj_frame(&in, t.pointer);
+		P_LEAVE(t.pointer, inj_serial++, t.surface);
+		inject(c, &in);
+		snprintf(out, outlen, "ok\n");
+		return;
+	}
+
+	snprintf(out, outlen, "err unknown command '%s'\n", cmd);
 }
 
 static void usage(FILE *f)
@@ -399,7 +739,9 @@ int main(int argc, char **argv)
 
 	char *lock_path = NULL;
 	int lock_fd = -1;
-	int listen_fds[2];
+	char ctl_path[sizeof(sock_path)] = "";
+	int ctl_lidx = -1;
+	int listen_fds[3];
 	int nlisten = 0;
 
 	if (x_display >= 0) {
@@ -441,6 +783,15 @@ int main(int argc, char **argv)
 		if (lfd < 0)
 			die("bind");
 		listen_fds[nlisten++] = lfd;
+
+		/* Control socket: injects forged input events into
+		 * proxied connections. */
+		snprintf(ctl_path, sizeof(ctl_path), "%s.ctl", sock_path);
+		int cfd = listen_unix(ctl_path, false);
+		if (cfd < 0)
+			die("bind ctl");
+		ctl_lidx = nlisten;
+		listen_fds[nlisten++] = cfd;
 	}
 
 	if (x_display >= 0) {
@@ -453,6 +804,7 @@ int main(int argc, char **argv)
 	} else {
 		fprintf(stderr, "wayluse: listening on %s\n", sock_path);
 		fprintf(stderr, "wayluse: proxying to %s\n", up_path);
+		fprintf(stderr, "wayluse: control socket: %s\n", ctl_path);
 		fprintf(stderr, "wayluse: run clients with: WAYLAND_DISPLAY=%s <command>\n",
 			name);
 	}
@@ -550,6 +902,17 @@ int main(int argc, char **argv)
 						  SOCK_CLOEXEC | SOCK_NONBLOCK);
 				if (cfd < 0)
 					break;
+				if (l == ctl_lidx) {
+					struct conn *c = calloc(1, sizeof(*c));
+					if (!c)
+						die("malloc");
+					c->cfd = cfd;
+					c->ufd = -1;
+					c->is_ctl = true;
+					c->next = conns;
+					conns = c;
+					continue;
+				}
 				int ufd = connect_upstream(up_path);
 				if (ufd < 0) {
 					if (verbose)
@@ -565,11 +928,13 @@ int main(int argc, char **argv)
 				c->cfd = cfd;
 				c->ufd = ufd;
 				c->id = ++next_id;
-				if (dump_enabled) {
-					if (x_display >= 0)
+				if (x_display >= 0) {
+					if (dump_enabled)
 						c->xs = x11_new(c->id);
-					else
-						c->ds = dump_new(c->id);
+				} else {
+					/* ds also tracks pointer/keyboard/
+					 * toplevel ids for ctl injection */
+					c->ds = dump_new(c->id, !dump_enabled);
 				}
 				c->next = conns;
 				conns = c;
@@ -589,6 +954,28 @@ int main(int argc, char **argv)
 			struct conn *c = carr[i];
 			short rc = pfds[nlisten + 2 * i].revents;
 			short ru = pfds[nlisten + 2 * i + 1].revents;
+
+			if (c->is_ctl) {
+				if (rc & (POLLIN | POLLHUP | POLLERR |
+					  POLLNVAL)) {
+					char buf[4096], out[8192];
+					ssize_t n = recv(c->cfd, buf,
+							 sizeof(buf) - 1,
+							 MSG_DONTWAIT);
+					if (n > 0) {
+						buf[n] = 0;
+						char *nl = strchr(buf, '\n');
+						if (nl)
+							nl[1] = 0;
+						ctl_process(conns, buf, out,
+							    sizeof(out));
+						send(c->cfd, out, strlen(out),
+						     MSG_NOSIGNAL);
+					}
+					c->dead = true;
+				}
+				continue;
+			}
 
 			if (rc & (POLLERR | POLLNVAL) ||
 			    ru & (POLLERR | POLLNVAL)) {
@@ -678,6 +1065,8 @@ int main(int argc, char **argv)
 	if (lock_fd >= 0)
 		close(lock_fd);
 	unlink(sock_path);
+	if (*ctl_path)
+		unlink(ctl_path);
 	if (lock_path) {
 		unlink(lock_path);
 		free(lock_path);

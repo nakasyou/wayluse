@@ -2,13 +2,23 @@ CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -Wpedantic
 PREFIX ?= /usr/local
 
+all: wayluse wayctl xctl
+
 wayluse: wayluse.c dump.c dump.h x11dump.c x11dump.h
 	$(CC) $(CFLAGS) -o $@ wayluse.c dump.c x11dump.c
 
-install: wayluse
+wayctl: wayctl.c
+	$(CC) $(CFLAGS) -o $@ wayctl.c
+
+xctl: xctl.c
+	$(CC) $(CFLAGS) -o $@ xctl.c
+
+install: all
 	install -Dm755 wayluse $(DESTDIR)$(PREFIX)/bin/wayluse
+	install -Dm755 wayctl $(DESTDIR)$(PREFIX)/bin/wayctl
+	install -Dm755 xctl $(DESTDIR)$(PREFIX)/bin/xctl
 
 clean:
-	rm -f wayluse
+	rm -f wayluse wayctl xctl
 
-.PHONY: install clean
+.PHONY: all install clean
