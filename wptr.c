@@ -333,7 +333,7 @@ static void make_pool(struct output *o)
 			m32(&m_, (uint32_t)o->w);
 			m32(&m_, (uint32_t)o->h);
 			m32(&m_, (uint32_t)o->w * 4);
-			m32(&m_, 1); /* XRGB8888 */
+			m32(&m_, 0); /* ARGB8888: alpha 0 = see-through */
 		});
 	}
 }
