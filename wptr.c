@@ -215,18 +215,19 @@ static const uint32_t palette[MAXPTR] = {
  * nose points up-right. A colored numbered badge distinguishes
  * pointers. */
 
-/* Traced from the reference image: nose NE, left wing,
- * bottom tail, and a concave notch between tail and wing.  Vertices
- * are at extrapolated sharp corners (centroid origin); the SDF bands
- * below round every corner. */
+/* Convex kite traced from the real browser-agent-cursor asset in
+ * the ChatGPT desktop app (46x48 PNG): nose, tail, left and top
+ * corners — rotated so the nose aims NE at rest.  Vertices are at
+ * extrapolated sharp corners (centroid origin); the SDF bands below
+ * round every corner like the asset. */
 static const float arrow[][2] = {
-	{ 24.0f, -15.9f }, /* nose tip */
-	{ 3.3f, 21.4f },   /* tail bottom */
-	{ -2.5f, 5.9f },   /* concave notch */
-	{ -21.7f, -10.9f },/* left wing */
+	{ 18.0f, -11.7f },  /* nose tip */
+	{ 11.4f, 18.0f },   /* tail bottom */
+	{ -14.5f, 2.0f },   /* left corner */
+	{ -15.4f, -9.1f },  /* top corner */
 };
 #define NARROW 4
-#define SPRSCALE 0.6f
+#define SPRSCALE 0.42f
 
 static float heading[MAXPTR];
 
@@ -332,33 +333,36 @@ static void draw_ptr(uint32_t *b, int bw, int bh, int gx, int gy, int id)
 		for (int x = x0; x <= x1; x++) {
 			float d = poly_dist((float)x, (float)y,
 					    (const float (*)[2])p, NARROW);
-			/* soft shadow, offset down-right */
-			float ds = poly_dist((float)x - 1.8f, (float)y - 2.5f,
-					     (const float (*)[2])p, NARROW);
-			float as = clampf(1.0f - ds / 6.0f);
+			/* subtle centered glow, like the real cursor */
+			float as = clampf(1.0f - d / 5.0f);
 			blendpx(b, bw, bh, gx + x, gy + y, 0xff000000,
 				as * as * 0.30f);
-			/* white edge: silhouette rounded at +5.4px */
-			float ae = clampf(5.4f - d);
+			/* white edge: silhouette rounded at +2.8px */
+			float ae = clampf(2.8f - d);
 			if (ae > 0)
 				blendpx(b, bw, bh, gx + x, gy + y,
 					0xffffffff, ae);
-			/* body: flat saturated blue, band to +1.8px */
-			float af = clampf(1.8f - d);
+			/* body: flat saturated blue, band to +1.5px */
+			float af = clampf(1.5f - d);
 			if (af > 0)
 				blendpx(b, bw, bh, gx + x, gy + y,
 					0xff0d13fa, af);
 		}
-	/* id badge riding just past the nose */
-	int bx = gx + (int)(cosf(heading[id]) * 25.0f);
-	int by = gy + (int)(sinf(heading[id]) * 25.0f);
-	for (int y = -9; y <= 9; y++)
-		for (int x = -9; x <= 9; x++) {
+	/* id badge only when multiple pointers are on screen */
+	int active = 0;
+	for (int i = 0; i < MAXPTR; i++)
+		active += ptrs[i].on;
+	if (active < 2)
+		return;
+	int bx = gx + (int)(cosf(heading[id]) * 14.0f);
+	int by = gy + (int)(sinf(heading[id]) * 14.0f);
+	for (int y = -7; y <= 7; y++)
+		for (int x = -7; x <= 7; x++) {
 			float dc = sqrtf((float)(x * x + y * y));
 			blendpx(b, bw, bh, bx + x, by + y, 0xffffffff,
-				clampf(7.0f - dc));
+				clampf(5.2f - dc));
 			blendpx(b, bw, bh, bx + x, by + y, col,
-				clampf(5.6f - dc));
+				clampf(4.0f - dc));
 		}
 	const char *d = digits[id & 7];
 	for (int y = 0; y < 5; y++)
@@ -776,7 +780,7 @@ static void ctl_cmd(char *l)
 				ptrs[id].x = nx;
 				ptrs[id].y = ny;
 				ptrs[id].on = 1;
-				heading[id] = -0.67f; /* rest pose: nose up-right */
+				heading[id] = -0.53f; /* rest pose: nose up-right */
 			}
 			if (ptrs[id].tx != nx || ptrs[id].ty != ny)
 				any_motion = 1;
