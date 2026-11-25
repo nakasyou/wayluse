@@ -209,27 +209,24 @@ static const uint32_t palette[MAXPTR] = {
 };
 
 /* ---------------- sprite ----------------
- * Codex-style cursor rendered as a signed-distance field: soft
- * shadow, white edge, indigo body with a slight vertical gradient.
- * The arrow rotates to face its direction of travel; at rest it
- * points up-left. A colored numbered badge distinguishes pointers. */
+ * Paper-plane cursor rendered as a signed-distance field: subtle
+ * soft shadow, rounded white edge, flat saturated-blue body.
+ * The plane rotates to face its direction of travel; at rest the
+ * nose points up-right. A colored numbered badge distinguishes
+ * pointers. */
 
+/* Traced from the reference image: nose NE, left wing,
+ * bottom tail, and a concave notch between tail and wing.  Vertices
+ * are at extrapolated sharp corners (centroid origin); the SDF bands
+ * below round every corner. */
 static const float arrow[][2] = {
-	{ 0.6f, -0.5f },  /* tip, chamfered */
-	{ -0.8f, 0.6f },
-	{ -0.8f, 13.8f }, /* left edge */
-	{ 0.4f, 15.0f },
-	{ 2.0f, 14.6f },
-	{ 4.9f, 11.7f },  /* notch */
-	{ 6.9f, 17.6f },
-	{ 9.4f, 18.6f },  /* tail bottom */
-	{ 10.7f, 16.9f },
-	{ 8.3f, 10.5f },
-	{ 12.9f, 9.9f },  /* right edge */
-	{ 12.9f, 8.3f },
+	{ 24.0f, -15.9f }, /* nose tip */
+	{ 3.3f, 21.4f },   /* tail bottom */
+	{ -2.5f, 5.9f },   /* concave notch */
+	{ -21.7f, -10.9f },/* left wing */
 };
-#define NARROW 12
-#define SPRSCALE 1.3f
+#define NARROW 4
+#define SPRSCALE 1.0f
 
 static float heading[MAXPTR];
 
@@ -327,40 +324,34 @@ static void draw_ptr(uint32_t *b, int bw, int bh, int gx, int gy, int id)
 		if (p[i][1] > y1)
 			y1 = (int)p[i][1];
 	}
-	x0 -= 6;
-	y0 -= 6;
-	x1 += 6;
-	y1 += 6;
+	x0 -= 8;
+	y0 -= 8;
+	x1 += 8;
+	y1 += 8;
 	for (int y = y0; y <= y1; y++)
 		for (int x = x0; x <= x1; x++) {
 			float d = poly_dist((float)x, (float)y,
 					    (const float (*)[2])p, NARROW);
 			/* soft shadow, offset down-right */
-			float ds = poly_dist((float)x - 2.5f, (float)y - 3.5f,
+			float ds = poly_dist((float)x - 1.8f, (float)y - 2.5f,
 					     (const float (*)[2])p, NARROW);
-			float as = clampf(1.0f - ds / 7.0f);
+			float as = clampf(1.0f - ds / 6.0f);
 			blendpx(b, bw, bh, gx + x, gy + y, 0xff000000,
-				as * as * 0.40f);
-			/* white edge: band from the shape out to +2.2px */
-			float ae = clampf(2.2f - d);
+				as * as * 0.30f);
+			/* white edge: silhouette rounded at +5.4px */
+			float ae = clampf(5.4f - d);
 			if (ae > 0)
 				blendpx(b, bw, bh, gx + x, gy + y,
 					0xffffffff, ae);
-			/* body: indigo, slightly darker toward the tail */
-			float af = clampf(0.5f - d);
-			if (af > 0) {
-				float t = clampf((float)(y - y0) / (y1 - y0));
-				int r = 0x55 - (int)(0x18 * t);
-				int g = 0x46 - (int)(0x14 * t);
-				int bl = 0xf0 - (int)(0x30 * t);
+			/* body: flat saturated blue, band to +1.8px */
+			float af = clampf(1.8f - d);
+			if (af > 0)
 				blendpx(b, bw, bh, gx + x, gy + y,
-					0xff000000 | (uint32_t)r << 16 |
-						(uint32_t)g << 8 | (uint32_t)bl,
-					af);
-			}
+					0xff0d13fa, af);
 		}
-	/* id badge near the tip */
-	int bx = gx + 17, by = gy - 2;
+	/* id badge riding just past the nose */
+	int bx = gx + (int)(cosf(heading[id]) * 40.0f);
+	int by = gy + (int)(sinf(heading[id]) * 40.0f);
 	for (int y = -9; y <= 9; y++)
 		for (int x = -9; x <= 9; x++) {
 			float dc = sqrtf((float)(x * x + y * y));
@@ -785,7 +776,7 @@ static void ctl_cmd(char *l)
 				ptrs[id].x = nx;
 				ptrs[id].y = ny;
 				ptrs[id].on = 1;
-				heading[id] = -2.0; /* rest pose: tip up-left */
+				heading[id] = -0.67f; /* rest pose: nose up-right */
 			}
 			if (ptrs[id].tx != nx || ptrs[id].ty != ny)
 				any_motion = 1;
