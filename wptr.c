@@ -215,19 +215,18 @@ static const uint32_t palette[MAXPTR] = {
  * nose points up-right. A colored numbered badge distinguishes
  * pointers. */
 
-/* Convex kite traced from the real browser-agent-cursor asset in
- * the ChatGPT desktop app (46x48 PNG): nose, tail, left and top
- * corners — rotated so the nose aims NE at rest.  Vertices are at
- * extrapolated sharp corners (centroid origin); the SDF bands below
- * round every corner like the asset. */
+/* Paper plane traced from the Sky agent cursor reference: nose NE,
+ * left wing, bottom tail, and a concave notch between tail and wing.
+ * Vertices are at extrapolated sharp corners (centroid origin); the
+ * SDF bands below round every corner. */
 static const float arrow[][2] = {
-	{ 18.0f, -11.7f },  /* nose tip */
-	{ 11.4f, 18.0f },   /* tail bottom */
-	{ -14.5f, 2.0f },   /* left corner */
-	{ -15.4f, -9.1f },  /* top corner */
+	{ 24.0f, -15.9f }, /* nose tip */
+	{ 3.3f, 21.4f },   /* tail bottom */
+	{ -2.5f, 5.9f },   /* concave notch */
+	{ -21.7f, -10.9f },/* left wing */
 };
 #define NARROW 4
-#define SPRSCALE 0.42f
+#define SPRSCALE 0.5f
 
 static float heading[MAXPTR];
 
@@ -780,7 +779,7 @@ static void ctl_cmd(char *l)
 				ptrs[id].x = nx;
 				ptrs[id].y = ny;
 				ptrs[id].on = 1;
-				heading[id] = -0.53f; /* rest pose: nose up-right */
+				heading[id] = -0.67f; /* rest pose: nose up-right */
 			}
 			if (ptrs[id].tx != nx || ptrs[id].ty != ny)
 				any_motion = 1;
