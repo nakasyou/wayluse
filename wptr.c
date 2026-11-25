@@ -209,14 +209,18 @@ static const uint32_t palette[MAXPTR] = {
 };
 
 /* ---------------- sprite ----------------
- * Classic arrow as a polygon; black outline pass behind the colored
- * fill, plus a numbered badge. 3x5 digit font on the badge. */
+ * Codex-style cursor: light-gray arrow with white edge and a drop
+ * shadow, rotated to face its direction of travel. A small colored
+ * numbered badge keeps pointers distinguishable. */
 
 static const float arrow[][2] = {
-	{ 0, 0 }, { 0, 15.5f }, { 4.2f, 11.8f }, { 7.2f, 18.5f },
-	{ 9.6f, 17.4f }, { 6.6f, 10.9f }, { 11.4f, 10.9f },
+	{ 0, 0 }, { 0, 14.5f }, { 4.8f, 11.2f }, { 7.4f, 17.5f },
+	{ 10, 15.8f }, { 7.4f, 10.2f }, { 12.4f, 10.2f },
 };
 #define NARROW 7
+#define SPRSCALE 1.25f
+
+static float heading[MAXPTR]; /* last travel direction, rad */
 
 static int inpoly(float x, float y, const float (*p)[2], int n,
 		  float grow)
@@ -274,18 +278,44 @@ static void putpx(uint32_t *b, int bw, int bh, int x, int y, uint32_t c)
 static void draw_ptr(uint32_t *b, int bw, int bh, int gx, int gy, int id)
 {
 	uint32_t col = palette[id & 7];
-	for (int y = -2; y < 24; y++)
-		for (int x = -2; x < 16; x++)
-			if (inpoly((float)x, (float)y, arrow, NARROW,
-				   1.6f))
+	/* rest aim (tip - body centroid) is atan2(-14.2,-6.5) ~= -2.0 rad;
+	 * rotate it onto the current heading */
+	float th = heading[id] + 2.0f;
+	float c = cosf(th) * SPRSCALE, s = sinf(th) * SPRSCALE;
+	float p[NARROW][2];
+	int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+	for (int i = 0; i < NARROW; i++) {
+		p[i][0] = arrow[i][0] * c - arrow[i][1] * s;
+		p[i][1] = arrow[i][0] * s + arrow[i][1] * c;
+		if (p[i][0] < x0) x0 = (int)p[i][0];
+		if (p[i][0] > x1) x1 = (int)p[i][0];
+		if (p[i][1] < y0) y0 = (int)p[i][1];
+		if (p[i][1] > y1) y1 = (int)p[i][1];
+	}
+	x0 -= 4; y0 -= 4; x1 += 4; y1 += 4;
+	/* drop shadow */
+	for (int y = y0; y <= y1; y++)
+		for (int x = x0; x <= x1; x++)
+			if (inpoly((float)x - 2.5f, (float)y - 2.5f,
+				   (const float (*)[2])p, NARROW, 0))
 				putpx(b, bw, bh, gx + x, gy + y,
-				      0xff000000);
-	for (int y = 0; y < 22; y++)
-		for (int x = 0; x < 14; x++)
-			if (inpoly((float)x, (float)y, arrow, NARROW, 0) ==
-			    1)
-				putpx(b, bw, bh, gx + x, gy + y, col);
-	int bx = gx + 13, by = gy - 1;
+				      0x50000000);
+	/* white edge */
+	for (int y = y0; y <= y1; y++)
+		for (int x = x0; x <= x1; x++)
+			if (inpoly((float)x, (float)y,
+				   (const float (*)[2])p, NARROW, 1.8f))
+				putpx(b, bw, bh, gx + x, gy + y,
+				      0xffffffff);
+	/* indigo body */
+	for (int y = y0; y <= y1; y++)
+		for (int x = x0; x <= x1; x++)
+			if (inpoly((float)x, (float)y,
+				   (const float (*)[2])p, NARROW, 0) == 1)
+				putpx(b, bw, bh, gx + x, gy + y,
+				      0xff4a3ee8);
+	/* id badge near the tip */
+	int bx = gx + 15, by = gy - 2;
 	for (int y = -7; y <= 7; y++)
 		for (int x = -7; x <= 7; x++) {
 			int d2 = x * x + y * y;
@@ -352,7 +382,7 @@ static void surf_redraw(struct output *o)
 			int lx = (int)ptrs[i].x - o->x;
 			int ly = (int)ptrs[i].y - o->y;
 			draw_ptr(b, o->w, o->h, lx, ly, i);
-			struct drect r = { lx - 4, ly - 8, 24, 32, 1 };
+			struct drect r = { lx - 32, ly - 32, 64, 64, 1 };
 			if (!uni.on)
 				uni = r;
 			else {
@@ -368,9 +398,9 @@ static void surf_redraw(struct output *o)
 			*L = r;
 		}
 		if (L->on && !(ptrs[i].on &&
-			       ptrs[i].x - 4 < o->x + o->w &&
-			       ptrs[i].x + 24 > o->x &&
-			       ptrs[i].y - 8 < o->y + o->h &&
+			       ptrs[i].x - 32 < o->x + o->w &&
+			       ptrs[i].x + 32 > o->x &&
+			       ptrs[i].y - 32 < o->y + o->h &&
 			       ptrs[i].y + 32 > o->y)) {
 			/* was drawn on this output, now gone: damage it */
 			int x2 = uni.on && uni.x + uni.w > L->x + L->w
@@ -709,6 +739,7 @@ static void ctl_cmd(char *l)
 				ptrs[id].x = nx;
 				ptrs[id].y = ny;
 				ptrs[id].on = 1;
+				heading[id] = -2.0; /* rest pose: tip up-left */
 			}
 			if (ptrs[id].tx != nx || ptrs[id].ty != ny)
 				any_motion = 1;
@@ -787,6 +818,7 @@ static void animate(void)
 			ptrs[i].y = ptrs[i].ty;
 			continue;
 		}
+		heading[i] = atan2(dy, dx);
 		ptrs[i].x += dx * 0.30;
 		ptrs[i].y += dy * 0.30;
 		moved = 1;
