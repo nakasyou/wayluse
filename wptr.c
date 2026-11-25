@@ -209,51 +209,82 @@ static const uint32_t palette[MAXPTR] = {
 };
 
 /* ---------------- sprite ----------------
- * Codex-style cursor: light-gray arrow with white edge and a drop
- * shadow, rotated to face its direction of travel. A small colored
- * numbered badge keeps pointers distinguishable. */
+ * Codex-style cursor rendered as a signed-distance field: soft
+ * shadow, white edge, indigo body with a slight vertical gradient.
+ * The arrow rotates to face its direction of travel; at rest it
+ * points up-left. A colored numbered badge distinguishes pointers. */
 
 static const float arrow[][2] = {
-	{ 0, 0 }, { 0, 14.5f }, { 4.8f, 11.2f }, { 7.4f, 17.5f },
-	{ 10, 15.8f }, { 7.4f, 10.2f }, { 12.4f, 10.2f },
+	{ 0.6f, -0.5f },  /* tip, chamfered */
+	{ -0.8f, 0.6f },
+	{ -0.8f, 13.8f }, /* left edge */
+	{ 0.4f, 15.0f },
+	{ 2.0f, 14.6f },
+	{ 4.9f, 11.7f },  /* notch */
+	{ 6.9f, 17.6f },
+	{ 9.4f, 18.6f },  /* tail bottom */
+	{ 10.7f, 16.9f },
+	{ 8.3f, 10.5f },
+	{ 12.9f, 9.9f },  /* right edge */
+	{ 12.9f, 8.3f },
 };
-#define NARROW 7
-#define SPRSCALE 1.25f
+#define NARROW 12
+#define SPRSCALE 1.3f
 
-static float heading[MAXPTR]; /* last travel direction, rad */
+static float heading[MAXPTR];
 
-static int inpoly(float x, float y, const float (*p)[2], int n,
-		  float grow)
+/* signed distance to polygon (<0 inside) via winding number */
+static float poly_dist(float px, float py, const float (*p)[2], int n)
 {
-	int in = 0;
+	float dmin = 1e9f;
+	int wn = 0;
 	for (int i = 0, j = n - 1; i < n; j = i++) {
-		float xi = p[i][0], yi = p[i][1];
-		float xj = p[j][0], yj = p[j][1];
-		if ((yi > y) != (yj > y) &&
-		    x < (xj - xi) * (y - yi) / (yj - yi) + xi)
-			in = !in;
+		float ax = p[j][0], ay = p[j][1];
+		float bx = p[i][0], by = p[i][1];
+		float ex = bx - ax, ey = by - ay;
+		float wx = px - ax, wy = py - ay;
+		float t = (wx * ex + wy * ey) / (ex * ex + ey * ey);
+		if (t < 0)
+			t = 0;
+		if (t > 1)
+			t = 1;
+		float dx = wx - t * ex, dy = wy - t * ey;
+		float d2 = dx * dx + dy * dy;
+		if (d2 < dmin)
+			dmin = d2;
+		if (ay <= py) {
+			if (by > py && ex * wy - ey * wx > 0)
+				wn++;
+		} else if (by <= py && ex * wy - ey * wx < 0)
+			wn--;
 	}
-	if (in)
-		return 1;
-	if (grow > 0) {
-		for (int i = 0, j = n - 1; i < n; j = i++) {
-			float ax = p[j][0], ay = p[j][1];
-			float bx = p[i][0], by = p[i][1];
-			float dx = bx - ax, dy = by - ay;
-			float t = ((x - ax) * dx + (y - ay) * dy) /
-				  (dx * dx + dy * dy);
-			if (t < 0)
-				t = 0;
-			if (t > 1)
-				t = 1;
-			float ex = ax + t * dx - x, ey = ay + t * dy - y;
-			if (ex * ex + ey * ey < grow * grow &&
-			    x > -grow && x < 14 + grow && y > -grow &&
-			    y < 21 + grow)
-				return 2;
-		}
-	}
-	return 0;
+	return wn ? -sqrtf(dmin) : sqrtf(dmin);
+}
+
+static float clampf(float v)
+{
+	return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+/* premultiplied src-over */
+static void blendpx(uint32_t *b, int bw, int bh, int x, int y,
+		    uint32_t c, float a)
+{
+	if (x < 0 || y < 0 || x >= bw || y >= bh || a <= 0)
+		return;
+	if (a > 1)
+		a = 1;
+	int sa = (int)(a * ((c >> 24) & 0xff) + 0.5f);
+	int inv = 255 - sa;
+	uint32_t d = b[y * bw + x];
+	int oa = sa + (((d >> 24) & 0xff) * inv >> 8);
+	int r = ((((c >> 16) & 0xff) * sa) +
+		 (((d >> 16) & 0xff) * inv)) >> 8;
+	int g = ((((c >> 8) & 0xff) * sa) +
+		 (((d >> 8) & 0xff) * inv)) >> 8;
+	int bl = (((c & 0xff) * sa) + ((d & 0xff) * inv)) >> 8;
+	b[y * bw + x] = (uint32_t)oa << 24 | (uint32_t)r << 16 |
+			(uint32_t)g << 8 | (uint32_t)bl;
 }
 
 static const char digits[][16] = {
@@ -269,66 +300,81 @@ static const char digits[][16] = {
 
 static struct drect last[MAXOUT][MAXPTR];
 
-static void putpx(uint32_t *b, int bw, int bh, int x, int y, uint32_t c)
-{
-	if (x >= 0 && y >= 0 && x < bw && y < bh)
-		b[y * bw + x] = c;
-}
-
 static void draw_ptr(uint32_t *b, int bw, int bh, int gx, int gy, int id)
 {
 	uint32_t col = palette[id & 7];
-	/* rest aim (tip - body centroid) is atan2(-14.2,-6.5) ~= -2.0 rad;
-	 * rotate it onto the current heading */
-	float th = heading[id] + 2.0f;
+	/* rest aim = tip -> body centroid; rotate it onto the heading */
+	float cx = 0, cy = 0;
+	for (int i = 1; i < NARROW; i++) {
+		cx += arrow[i][0];
+		cy += arrow[i][1];
+	}
+	cx /= NARROW - 1;
+	cy /= NARROW - 1;
+	float th = heading[id] - atan2f(-cy, -cx);
 	float c = cosf(th) * SPRSCALE, s = sinf(th) * SPRSCALE;
 	float p[NARROW][2];
 	int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
 	for (int i = 0; i < NARROW; i++) {
 		p[i][0] = arrow[i][0] * c - arrow[i][1] * s;
 		p[i][1] = arrow[i][0] * s + arrow[i][1] * c;
-		if (p[i][0] < x0) x0 = (int)p[i][0];
-		if (p[i][0] > x1) x1 = (int)p[i][0];
-		if (p[i][1] < y0) y0 = (int)p[i][1];
-		if (p[i][1] > y1) y1 = (int)p[i][1];
+		if (p[i][0] < x0)
+			x0 = (int)p[i][0];
+		if (p[i][0] > x1)
+			x1 = (int)p[i][0];
+		if (p[i][1] < y0)
+			y0 = (int)p[i][1];
+		if (p[i][1] > y1)
+			y1 = (int)p[i][1];
 	}
-	x0 -= 4; y0 -= 4; x1 += 4; y1 += 4;
-	/* drop shadow */
+	x0 -= 6;
+	y0 -= 6;
+	x1 += 6;
+	y1 += 6;
 	for (int y = y0; y <= y1; y++)
-		for (int x = x0; x <= x1; x++)
-			if (inpoly((float)x - 2.5f, (float)y - 2.5f,
-				   (const float (*)[2])p, NARROW, 0))
-				putpx(b, bw, bh, gx + x, gy + y,
-				      0x50000000);
-	/* white edge */
-	for (int y = y0; y <= y1; y++)
-		for (int x = x0; x <= x1; x++)
-			if (inpoly((float)x, (float)y,
-				   (const float (*)[2])p, NARROW, 1.8f))
-				putpx(b, bw, bh, gx + x, gy + y,
-				      0xffffffff);
-	/* indigo body */
-	for (int y = y0; y <= y1; y++)
-		for (int x = x0; x <= x1; x++)
-			if (inpoly((float)x, (float)y,
-				   (const float (*)[2])p, NARROW, 0) == 1)
-				putpx(b, bw, bh, gx + x, gy + y,
-				      0xff4a3ee8);
+		for (int x = x0; x <= x1; x++) {
+			float d = poly_dist((float)x, (float)y,
+					    (const float (*)[2])p, NARROW);
+			/* soft shadow, offset down-right */
+			float ds = poly_dist((float)x - 2.5f, (float)y - 3.5f,
+					     (const float (*)[2])p, NARROW);
+			float as = clampf(1.0f - ds / 7.0f);
+			blendpx(b, bw, bh, gx + x, gy + y, 0xff000000,
+				as * as * 0.40f);
+			/* white edge: band from the shape out to +2.2px */
+			float ae = clampf(2.2f - d);
+			if (ae > 0)
+				blendpx(b, bw, bh, gx + x, gy + y,
+					0xffffffff, ae);
+			/* body: indigo, slightly darker toward the tail */
+			float af = clampf(0.5f - d);
+			if (af > 0) {
+				float t = clampf((float)(y - y0) / (y1 - y0));
+				int r = 0x55 - (int)(0x18 * t);
+				int g = 0x46 - (int)(0x14 * t);
+				int bl = 0xf0 - (int)(0x30 * t);
+				blendpx(b, bw, bh, gx + x, gy + y,
+					0xff000000 | (uint32_t)r << 16 |
+						(uint32_t)g << 8 | (uint32_t)bl,
+					af);
+			}
+		}
 	/* id badge near the tip */
-	int bx = gx + 15, by = gy - 2;
-	for (int y = -7; y <= 7; y++)
-		for (int x = -7; x <= 7; x++) {
-			int d2 = x * x + y * y;
-			if (d2 <= 49)
-				putpx(b, bw, bh, bx + x, by + y,
-				      d2 <= 36 ? col : 0xff000000);
+	int bx = gx + 17, by = gy - 2;
+	for (int y = -9; y <= 9; y++)
+		for (int x = -9; x <= 9; x++) {
+			float dc = sqrtf((float)(x * x + y * y));
+			blendpx(b, bw, bh, bx + x, by + y, 0xffffffff,
+				clampf(8.0f - dc));
+			blendpx(b, bw, bh, bx + x, by + y, col,
+				clampf(6.4f - dc));
 		}
 	const char *d = digits[id & 7];
 	for (int y = 0; y < 5; y++)
 		for (int x = 0; x < 3; x++)
 			if (d[y * 3 + x] == '#')
-				putpx(b, bw, bh, bx - 1 + x, by - 2 + y,
-				      0xff000000);
+				blendpx(b, bw, bh, bx - 2 + x, by - 2 + y,
+					0xff202020, 1.0f);
 }
 
 /* ---------------- shm buffers ---------------- */
