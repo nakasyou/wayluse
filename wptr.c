@@ -226,7 +226,7 @@ static const float arrow[][2] = {
 	{ -21.7f, -10.9f },/* left wing */
 };
 #define NARROW 4
-#define SPRSCALE 1.0f
+#define SPRSCALE 0.6f
 
 static float heading[MAXPTR];
 
@@ -350,15 +350,15 @@ static void draw_ptr(uint32_t *b, int bw, int bh, int gx, int gy, int id)
 					0xff0d13fa, af);
 		}
 	/* id badge riding just past the nose */
-	int bx = gx + (int)(cosf(heading[id]) * 40.0f);
-	int by = gy + (int)(sinf(heading[id]) * 40.0f);
+	int bx = gx + (int)(cosf(heading[id]) * 25.0f);
+	int by = gy + (int)(sinf(heading[id]) * 25.0f);
 	for (int y = -9; y <= 9; y++)
 		for (int x = -9; x <= 9; x++) {
 			float dc = sqrtf((float)(x * x + y * y));
 			blendpx(b, bw, bh, bx + x, by + y, 0xffffffff,
-				clampf(8.0f - dc));
+				clampf(7.0f - dc));
 			blendpx(b, bw, bh, bx + x, by + y, col,
-				clampf(6.4f - dc));
+				clampf(5.6f - dc));
 		}
 	const char *d = digits[id & 7];
 	for (int y = 0; y < 5; y++)
