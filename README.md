@@ -20,14 +20,31 @@ An agent can therefore watch and drive windows in the background while the user 
 | [`wayluse`](packages/wayluse)         | Rust executable that exposes the combined `wayluse` CLI and calls the C implementation over FFI |
 | [`wayland-use`](packages/wayland-use) | Wayland proxy, app launcher, input injection, capture, and daemon control socket                |
 
-## Build and run
+## Install
 
-Install the npm distribution with `bun i -g wayluse` on Linux x64 or arm64 with glibc. JavaScript projects can install `wayluse` and import the Sky-compatible client from `wayluse/sky`.
+Choose one method to install the CLI.
 
-Build and install the combined CLI from source with Cargo. The build also needs a C compiler and archiver.
+- **Nix profile** — run `nix profile install github:nakasyou/wayluse` on Linux x86-64 or arm64.
+- **Nix dotfiles** — add `inputs.wayluse.url = "github:nakasyou/wayluse";` to your flake. Add the input's `packages.${pkgs.stdenv.hostPlatform.system}.default` to `home.packages` or `environment.systemPackages`, then rebuild with your usual command.
+- **npm** — run `npm i -g wayluse` or `bun i -g wayluse` on Linux x64 or arm64 with glibc. The npm CLI requires Node.js 22.18 or newer.
+- **From source** — run `cargo install --path packages/wayluse --locked` from this repository. The build also needs a C compiler and archiver.
+
+For the Sky-compatible JavaScript client, install the npm package and import from `wayluse/sky`.
+
+## Add the agent skill
+
+Paste this prompt into your coding agent. The [Wayluse skill](.agents/skills/wayluse/SKILL.md) includes setup instructions and references for both the CLI and Sky.
+
+```text
+Add the Wayluse skill from https://github.com/nakasyou/wayluse to my agent's skills directory.
+Copy the entire .agents/skills/wayluse directory, including SKILL.md and references/.
+```
+
+## Run
+
+Start the daemon from your Wayland session.
 
 ```sh
-cargo install --path packages/wayluse --locked
 wayluse daemon
 ```
 
