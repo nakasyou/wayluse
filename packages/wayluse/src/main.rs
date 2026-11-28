@@ -1,6 +1,7 @@
 use std::ffi::{CString, c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::process;
+use wayluse_rpc as _;
 
 unsafe extern "C" {
     fn wayland_use_run(argc: c_int, argv: *mut *mut c_char) -> c_int;

@@ -156,9 +156,9 @@ export function buildClient(deps: ClientDeps): FullDesktopComputerUseClient {
 
   /**
    * Type ASCII text into `sel`, splitting around characters that the
-   * line-based `type` command cannot deliver: leading spaces/tabs are
+   * daemon's `type` command cannot deliver: leading spaces/tabs are
    * stripped server-side so they are sent as `key` events, and
-   * newlines end the wire line so they become `key 28` (Return).
+   * line breaks are sent as `key 28` (Return).
    * Returns the number of characters actually injected.
    */
   async function typeInto(sel: string, text: string): Promise<number> {
@@ -859,7 +859,7 @@ export function buildClient(deps: ClientDeps): FullDesktopComputerUseClient {
  * assignable to `Omit<FullDesktopComputerUseClient, "target">`, then
  * layers the Wayland-native extensions (virtual pointers, focus
  * restore, display discovery, headless file-picker queue) directly on
- * the daemon's line protocol — no internal JSON-RPC.
+ * the daemon's framed JSON-RPC control socket.
  */
 export function buildWayluseClient(deps: ClientDeps): WayluseComputerUseClient {
   const base = buildClient(deps)
@@ -1005,7 +1005,7 @@ export function createClient(
 
 /**
  * Create an explicit `target: "linux"` client for `@oai/sky`
- * compatibility. Same daemon, same line protocol, `FullDesktop` types
+ * compatibility. Same daemon, same JSON-RPC protocol, `FullDesktop` types
  * only.
  */
 export function createLinuxClient(

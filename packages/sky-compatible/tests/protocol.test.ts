@@ -79,17 +79,21 @@ describe('WayluseClient over a real unix socket', () => {
     }
   })
 
-  async function echoServer(respond: (line: string) => string): Promise<string> {
+  async function echoServer(respond: (request: unknown) => object): Promise<string> {
     const dir = mkdtempSync(join(tmpdir(), 'wayluse-test-'))
     const path = join(dir, 'test.ctl')
     sockets.push(path)
     const server = createServer((socket) => {
-      let buf = ''
-      socket.on('data', (chunk) => {
-        buf += chunk.toString('utf8')
-        const idx = buf.indexOf('\n')
-        if (idx < 0) return
-        socket.end(respond(buf.slice(0, idx)))
+      let buf = Buffer.alloc(0)
+      socket.on('data', (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk])
+        if (buf.length < 4 || buf.length < 4 + buf.readUInt32LE()) return
+        const request: unknown = JSON.parse(buf.toString('utf8', 4))
+        const body = Buffer.from(JSON.stringify(respond(request)))
+        const header = Buffer.alloc(4)
+        header.writeUInt32LE(body.length)
+        socket.write(header.subarray(0, 2))
+        setImmediate(() => socket.end(Buffer.concat([header.subarray(2), body])))
       })
     })
     servers.push(server)
@@ -98,11 +102,59 @@ describe('WayluseClient over a real unix socket', () => {
     return path
   }
 
-  it('writes a line and reads the reply until EOF', async () => {
-    const path = await echoServer((line) => (line === 'list' ? 'conn=1\nend\n' : 'ok\n'))
+  it('writes framed JSON-RPC and reads a fragmented response', async () => {
+    const requests: Array<unknown> = []
+    const path = await echoServer((request) => {
+      requests.push(request)
+      if (requests.length === 1) {
+        return { jsonrpc: '2.0', id: 1, result: { output: 'conn=1\nend\n' } }
+      }
+      if (requests.length === 2) {
+        return { jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'no such window' } }
+      }
+      return { jsonrpc: '2.0', id: 1, result: { output: 'ok\n' } }
+    })
     const client = new WayluseClient({ socketPath: path })
     await expect(client.command('list')).resolves.toBe('conn=1\nend\n')
-    await expect(client.command('focus 3')).resolves.toBe('ok\n')
+    await expect(run(client, 'focus 3')).rejects.toThrow('no such window')
+    await expect(client.command('click 3:10 12 34 right')).resolves.toBe('ok\n')
+    expect(requests).toEqual([
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'request',
+        params: {
+          clientApiVersion: 'WayluseComputerUseIPC-1',
+          requestType: 'WayluseIPCListWindowsRequest',
+          request: {},
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'request',
+        params: {
+          clientApiVersion: 'WayluseComputerUseIPC-1',
+          requestType: 'WayluseIPCCommandRequest',
+          request: { command: 'focus', arguments: ['3'] },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'request',
+        params: {
+          clientApiVersion: 'WayluseComputerUseIPC-1',
+          requestType: 'ComputerUseIPCAppPerformActionRequest',
+          request: {
+            app: '3:10',
+            action: {
+              click: { at: { coordinate: { _0: [12, 34] } }, clickCount: 1, mouseButton: 1 },
+            },
+          },
+        },
+      },
+    ])
   })
 
   it('fails clearly when the socket does not exist', async () => {

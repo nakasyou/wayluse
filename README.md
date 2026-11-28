@@ -124,6 +124,7 @@ wayluse screen /tmp/screen.png            # whole screen
 ## Custom socket name
 
 With `wayluse daemon -n NAME`, launch apps via `wayluse launch -n NAME -- <cmd>` and control them via `wayluse -n NAME <cmd>` (or `wayluse -s "$XDG_RUNTIME_DIR/NAME.ctl" <cmd>`).
+The CLI and the Sky client use the same [JSON-RPC control socket protocol](packages/wayluse/README.md#json-rpc-control-socket).
 
 ## X11
 

@@ -45,6 +45,7 @@
 #include "focus.h"
 #include "dbus_wire.h"
 #include "dbus_proxy.h"
+#include "control_rpc.h"
 
 #define CHUNK_SIZE      (16 * 1024)
 #define MAX_FDS         253 /* SCM_MAX_FD */
@@ -108,6 +109,10 @@ struct conn {
 	bool up_shut, cl_shut; /* shutdown(SHUT_WR) already sent */
 	bool dead;
 	bool is_ctl;
+	bool rpc_dispatched, rpc_replied;
+	unsigned char rpc_header[4];
+	unsigned char *rpc_body;
+	size_t rpc_header_read, rpc_len, rpc_body_read;
 	bool is_xwayland;
 	int id;
 	struct dump_state *ds;
@@ -1287,17 +1292,48 @@ static int connect_upstream(const char *path)
 	return fd;
 }
 
+static void ctl_queue_frame(struct conn *c, const unsigned char *frame, size_t len)
+{
+	c->rpc_replied = true;
+	if (!len) {
+		c->dead = true;
+		return;
+	}
+	while (len) {
+		struct chunk *chunk = calloc(1, sizeof(*chunk));
+		if (!chunk)
+			die("malloc");
+		chunk->len = len < sizeof(chunk->data) ? len : sizeof(chunk->data);
+		memcpy(chunk->data, frame, chunk->len);
+		queue_push(&c->to_cl, chunk);
+		frame += chunk->len;
+		len -= chunk->len;
+	}
+}
+
+static void ctl_reply(struct conn *c, const char *output)
+{
+	if (c->dead || c->rpc_replied || !c->rpc_body)
+		return;
+	unsigned char frame[RPC_FRAME_LIMIT + 4];
+	size_t len = wayluse_rpc_reply(c->rpc_body, c->rpc_len, output,
+				      frame, sizeof(frame));
+	ctl_queue_frame(c, frame, len);
+}
+
+static size_t ctl_frame_length(const unsigned char header[4])
+{
+	return (uint32_t)header[0] | (uint32_t)header[1] << 8 |
+	       (uint32_t)header[2] << 16 | (uint32_t)header[3] << 24;
+}
+
 static void conn_free_inj(struct conn *c)
 {
 	struct inj_step *s = c->inj_head;
 	while (s) {
 		struct inj_step *next = s->next;
-		if (s->reply_ctl) {
-			const char *err = "err client disconnected\n";
-			send(s->reply_ctl->cfd, err, strlen(err), MSG_NOSIGNAL);
-			shutdown(s->reply_ctl->cfd, SHUT_WR);
-			s->reply_ctl->dead = true;
-		}
+		if (s->reply_ctl)
+			ctl_reply(s->reply_ctl, "err client disconnected\n");
 		free(s);
 		s = next;
 	}
@@ -1335,6 +1371,7 @@ static void conn_free(struct conn *c)
 		close(c->ufd);
 	queue_free(&c->to_up);
 	queue_free(&c->to_cl);
+	free(c->rpc_body);
 	free(c);
 }
 
@@ -1366,7 +1403,7 @@ static void reap_dead_conns(struct conn **conns)
 /* ---------------- control socket + event injection ----------------
  *
  * wayluse also listens on <socket>.ctl (e.g. wayluse.ctl), a
- * line-protocol command socket. Commands inject forged
+ * framed JSON-RPC command socket. Commands inject forged
  * compositor->client events into a proxied connection, so the app
  * processes input without the compositor focus ever moving - the
  * Wayland analogue of XSendEvent to a background window.
@@ -1947,12 +1984,8 @@ static void inj_flush_due(struct conn *conns, int *timeout_ms)
 				memcpy(tmp.data, s->data, s->len);
 				inject_filtered(c, s->refs, s->nrefs, &tmp);
 			}
-			if (s->reply_ctl) {
-				send(s->reply_ctl->cfd, s->reply,
-				     strlen(s->reply), MSG_NOSIGNAL);
-				shutdown(s->reply_ctl->cfd, SHUT_WR);
-				s->reply_ctl->dead = true;
-			}
+			if (s->reply_ctl)
+				ctl_reply(s->reply_ctl, s->reply);
 			free(s);
 		}
 		if (c->inj_head) {
@@ -1971,10 +2004,8 @@ static void shot_done(void *ctx, int ok, const char *msg)
 	struct conn *w = ctx;
 	if (shot_waiter == w)
 		shot_waiter = NULL;
-	if (w) {
-		send(w->cfd, msg, strlen(msg), MSG_NOSIGNAL);
-		w->dead = true;
-	}
+	if (w)
+		ctl_reply(w, msg);
 	(void)ok;
 }
 
@@ -3498,6 +3529,60 @@ static int ctl_process_ex(struct conn *conns, struct conn *self, char *line,
 	return 1;
 }
 
+static void ctl_read_frame(struct conn *conns, struct conn *c)
+{
+	if (c->rpc_dispatched) {
+		unsigned char extra;
+		ssize_t n = recv(c->cfd, &extra, 1, 0);
+		if (!n)
+			c->c_eof = true;
+		else if (n > 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+			c->dead = true;
+		return;
+	}
+
+	while (!c->rpc_body || c->rpc_body_read < c->rpc_len) {
+		bool header = !c->rpc_body;
+		unsigned char *buf = header ? c->rpc_header : c->rpc_body;
+		size_t *read_count = header ? &c->rpc_header_read : &c->rpc_body_read;
+		size_t size = header ? sizeof(c->rpc_header) : c->rpc_len;
+		ssize_t n = recv(c->cfd, buf + *read_count, size - *read_count, 0);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			if (!n || (errno != EAGAIN && errno != EWOULDBLOCK))
+				c->dead = true;
+			return;
+		}
+		*read_count += (size_t)n;
+		if (header && *read_count == size) {
+			c->rpc_len = ctl_frame_length(c->rpc_header);
+			if (!c->rpc_len || c->rpc_len > RPC_FRAME_LIMIT) {
+				c->dead = true;
+				return;
+			}
+			c->rpc_body = malloc(c->rpc_len);
+			if (!c->rpc_body)
+				die("malloc");
+		}
+	}
+
+	c->rpc_dispatched = true;
+	char command[8192] = "", output[8192] = "";
+	unsigned char frame[RPC_FRAME_LIMIT + 4];
+	size_t len = wayluse_rpc_decode(c->rpc_body, c->rpc_len,
+				       command, sizeof(command), frame, sizeof(frame));
+	if (len || !*command) {
+		ctl_queue_frame(c, frame, len);
+		return;
+	}
+	int status = ctl_screen(c, command, output, sizeof(output));
+	if (!status)
+		status = ctl_process_ex(conns, c, command, output, sizeof(output));
+	if (status == 1)
+		ctl_reply(c, output);
+}
+
 static void __attribute__((unused)) ctl_process(struct conn *conns, char *line,
 						char *out, size_t outlen)
 {
@@ -4076,36 +4161,17 @@ static int daemon_main(int argc, char **argv, const char *default_name)
 			short ru = pfds[nlisten + 2 * i + 1].revents;
 
 			if (c->is_ctl) {
-				if (rc & (POLLIN | POLLHUP | POLLERR |
-					  POLLNVAL)) {
-					char buf[4096], out[8192];
-					ssize_t n = recv(c->cfd, buf,
-							 sizeof(buf) - 1,
-							 MSG_DONTWAIT);
-					if (n > 0) {
-						buf[n] = 0;
-						char *nl = strchr(buf, '\n');
-						if (nl)
-							nl[1] = 0;
-						int sr = ctl_screen(c, buf,
-								    out,
-								    sizeof(out));
-						if (sr == 0)
-							sr = ctl_process_ex(conns, c, buf,
-									    out,
-									    sizeof(out));
-						if (sr == 1) {
-							send(c->cfd, out,
-							     strlen(out),
-							     MSG_NOSIGNAL);
-							c->dead = true;
-						}
-						/* sr == 2: deferred; shot_done or
-						 * inj_flush_due replies, then closes. */
-					} else {
-						c->dead = true;
-					}
+				if (rc & (POLLHUP | POLLERR | POLLNVAL)) {
+					c->dead = true;
+					continue;
 				}
+				if ((rc & POLLIN) && !c->rpc_replied)
+					ctl_read_frame(conns, c);
+				if (!c->dead && (rc & POLLOUT) &&
+				    pump_write(c->cfd, &c->to_cl, &c->bytes_down) < 0)
+					c->dead = true;
+				if (c->rpc_replied && !c->to_cl.head)
+					c->dead = true;
 				continue;
 			}
 
@@ -4377,6 +4443,34 @@ static int ctl_write_all(int fd, const char *buf, size_t len)
 	return 0;
 }
 
+static int ctl_read_all(int fd, unsigned char *buf, size_t len)
+{
+	while (len) {
+		ssize_t n = read(fd, buf, len);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return -1;
+		buf += n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+static int ctl_exchange(int fd, const char *line, char *reply, size_t cap)
+{
+	unsigned char frame[RPC_FRAME_LIMIT + 4];
+	size_t len = wayluse_rpc_encode_command(line, frame, sizeof(frame));
+	if (!len || ctl_write_all(fd, (const char *)frame, len) < 0 ||
+	    ctl_read_all(fd, frame, 4) < 0)
+		return -1;
+	len = ctl_frame_length(frame);
+	if (!len || len > RPC_FRAME_LIMIT || ctl_read_all(fd, frame, len) < 0 ||
+	    !wayluse_rpc_decode_reply(frame, len, reply, cap))
+		return -1;
+	return 0;
+}
+
 static int ctl_client_main(int argc, char **argv,
 			   const char *sock_arg, const char *name_arg)
 {
@@ -4447,18 +4541,15 @@ static int ctl_client_main(int argc, char **argv,
 		perror(sock);
 		return 1;
 	}
-	if (ctl_write_all(fd, line, off) < 0) {
-		perror("write");
-		close(fd);
+	line[off] = 0;
+	char reply[8192];
+	int status = ctl_exchange(fd, line, reply, sizeof(reply));
+	close(fd);
+	if (status < 0) {
+		fprintf(stderr, "wayluse: invalid or incomplete JSON-RPC reply\n");
 		return 1;
 	}
-	char rb[8192];
-	ssize_t n;
-	while ((n = read(fd, rb, sizeof(rb))) > 0 || (n < 0 && errno == EINTR)) {
-		if (n > 0)
-			fwrite(rb, 1, (size_t)n, stdout);
-	}
-	close(fd);
+	fputs(reply, stdout);
 	return 0;
 }
 
@@ -4522,27 +4613,13 @@ static int launch_main(int argc, char **argv,
 		return 1;
 	}
 
-	const char req[] = "display\n";
-	if (ctl_write_all(fd, req, sizeof(req) - 1) < 0) {
-		perror("write");
-		close(fd);
+	char rb[1024];
+	int status = ctl_exchange(fd, "display", rb, sizeof(rb));
+	close(fd);
+	if (status < 0) {
+		fprintf(stderr, "wayluse: invalid or incomplete display reply\n");
 		return 1;
 	}
-	char rb[1024];
-	size_t rlen = 0;
-	while (rlen + 1 < sizeof(rb)) {
-		ssize_t n = read(fd, rb + rlen, sizeof(rb) - 1 - rlen);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			break;
-		}
-		if (n == 0)
-			break;
-		rlen += (size_t)n;
-	}
-	close(fd);
-	rb[rlen] = 0;
 
 	char wl_disp[256] = "";
 	char x11_disp[64] = "";

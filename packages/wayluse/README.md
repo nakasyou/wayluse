@@ -21,29 +21,36 @@ The client connects to the running daemon over its local control socket.
 
 See the [project README](https://github.com/nakasyou/wayluse) for daemon options and compositor requirements.
 
-## JSON-RPC protocol schema
+## JSON-RPC control socket
 
-[src/rpc-schema.json](src/rpc-schema.json) defines the proposed JSON-RPC 2.0
-message format. The existing daemon control socket uses its line protocol.
-The proposed framing is a 4-byte little-endian byte count followed by UTF-8
-JSON. The schema validates the decoded JSON message.
+The CLI and Sky client both communicate with the daemon using JSON-RPC 2.0
+over the existing Unix socket (`$XDG_RUNTIME_DIR/wayluse.ctl` by default).
+Each connection carries one request and one response. Each message starts with
+a 4-byte little-endian body length, followed by that many UTF-8 JSON bytes.
+The body limit is 128 KiB. [src/rpc-schema.json](src/rpc-schema.json) defines
+the decoded messages.
 
-The client sends `ping` with `params.clientApiVersion` set to
-`WayluseComputerUseIPC-1`. The server returns the same version as
-`result.serverApiVersion`. For operations, the JSON-RPC method is `request`.
-Its params carry `clientApiVersion`, `requestType`, and a `request` object.
-`deadlineUnixMilliseconds` and `codexTurnMetadata` are optional envelope fields.
+Send `ping` with `params.clientApiVersion` set to `WayluseComputerUseIPC-1`
+to check compatibility. The daemon returns `result.serverApiVersion`.
+Operation calls use `method: "request"` and send `clientApiVersion`,
+`requestType`, and `request` in `params`. The envelope also accepts
+`deadlineUnixMilliseconds` and `codexTurnMetadata`.
 
-| `requestType`                           | Wayluse operation                                                                    | `request` fields                                                                                              |
-| --------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
-| `ComputerUseIPCListAppsRequest`         | `sky.list_apps()`                                                                    | Empty object                                                                                                  |
-| `ComputerUseIPCAppStartRequest`         | `sky.launch_app()`                                                                   | `app` is a desktop application ID                                                                             |
-| `ComputerUseIPCAppGetSkyshotRequest`    | `sky.get_window_state()`                                                             | `app` selects a window. `disableDiff` is accepted for payload compatibility. Wayluse returns a full snapshot. |
-| `ComputerUseIPCAppPerformActionRequest` | `sky.click()`, `sky.drag()`, `sky.scroll()`, `sky.press_key()`, or `sky.type_text()` | `app` selects a window. `action` contains one of `click`, `drag`, `scroll`, `pressKey`, or `type`.            |
-| `WayluseIPCListWindowsRequest`          | `sky.list_windows()`                                                                 | Empty object                                                                                                  |
+| `requestType`                           | Daemon operation                                                                                                | `request` fields                                                                                           |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `WayluseIPCListWindowsRequest`          | List injectable windows                                                                                         | Empty object                                                                                               |
+| `ComputerUseIPCAppPerformActionRequest` | Click, drag, scroll, press a key, or type text                                                                  | `app` selects a window. `action` contains exactly one of `click`, `drag`, `scroll`, `pressKey`, or `type`. |
+| `WayluseIPCCommandRequest`              | Run a Wayluse control command such as `display`, `toplevels`, `focus`, `screen`, `shot`, `pointer`, or `picker` | `command` is the command name. `arguments` contains its positional arguments and flags in order.           |
 
-For window requests, `app` accepts a Wayluse selector such as `1:10`. Pointer
-actions use window-relative logical coordinates. Click and scroll use
-`at.coordinate._0` for the point. Drag uses `from` and `to`. The shared
-`ComputerUseIPC*` names and action shapes follow the
+The daemon returns operation output in `result.output` and failures in
+`error`. Its output keeps the CLI's text format. Sky assembles its app list
+from local desktop entries and window records, starts apps locally, and builds
+window state from the window list and `shot` calls.
+
+The shared action request follows the
 [macOS Sky IPC layout](https://github.com/missuo/wisp/blob/main/DESIGN.md#141-ipc-protocol).
+Use a Wayluse selector such as `1:10` for `app`. Coordinates are logical
+pixels relative to the window. Click and scroll use `at.coordinate._0`, and
+drag uses `from` and `to`. Click supports a count of one or two. Scroll
+converts each page to 300 logical pixels. `pressKey` accepts one Wayluse key
+name or code.

@@ -1,12 +1,10 @@
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
 
-/**
- * Minimal transport abstraction over the wayluse control socket.
- * The wire protocol is line based: write `${command}\n`, read the
- * UTF-8 reply until EOF (the daemon closes the connection after every
- * reply, including deferred replies for `screen`, `type`, and `key`).
- */
+const API_VERSION = 'WayluseComputerUseIPC-1'
+const FRAME_LIMIT = 128 * 1024
+
+/** Command interface used by the Sky backend and injected transports. */
 export type WayluseTransport = {
   command(line: string): Promise<string>
 }
@@ -31,7 +29,52 @@ export function resolveSocketPath(
   return join(dir, `${options.socketName ?? 'wayluse'}.ctl`)
 }
 
-/** Wayluse ctl-socket client speaking the raw line protocol. */
+function commandPayload(line: string) {
+  if (line === 'list') return { requestType: 'WayluseIPCListWindowsRequest', request: {} }
+  const [command, ...args] = line.split(' ')
+  const [app, x, y, button, ...extra] = args
+  if (
+    (command === 'click' || command === 'doubleclick') &&
+    app &&
+    !/\s/.test(app) &&
+    x !== undefined &&
+    y !== undefined &&
+    /^[+-]?\d+$/.test(x) &&
+    /^[+-]?\d+$/.test(y) &&
+    extra.length === 0
+  ) {
+    const point = [Number(x), Number(y)]
+    const mouseButton = ['left', 'right', 'middle'].indexOf(button?.toLowerCase() ?? 'left')
+    if (mouseButton >= 0 && point.every((n) => n >= -2147483648 && n <= 2147483647)) {
+      return {
+        requestType: 'ComputerUseIPCAppPerformActionRequest',
+        request: {
+          app,
+          action: {
+            click: {
+              at: { coordinate: { _0: point } },
+              clickCount: command === 'click' ? 1 : 2,
+              mouseButton,
+            },
+          },
+        },
+      }
+    }
+  }
+  if (app && !/\s/.test(app) && x) {
+    const action =
+      command === 'key' && y === undefined && !/\s/.test(x)
+        ? { pressKey: { _0: x } }
+        : command === 'type'
+          ? { type: { _0: args.slice(1).join(' ') } }
+          : undefined
+    if (action)
+      return { requestType: 'ComputerUseIPCAppPerformActionRequest', request: { app, action } }
+  }
+  return { requestType: 'WayluseIPCCommandRequest', request: { command, arguments: args } }
+}
+
+/** Wayluse ctl-socket client speaking framed JSON-RPC. */
 export class WayluseClient implements WayluseTransport {
   readonly socketPath: string
   private readonly timeoutMs: number
@@ -42,35 +85,96 @@ export class WayluseClient implements WayluseTransport {
   }
 
   command(line: string): Promise<string> {
+    const body = Buffer.from(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'request',
+        params: {
+          clientApiVersion: API_VERSION,
+          ...commandPayload(line),
+        },
+      }),
+    )
+    if (body.length > FRAME_LIMIT) return Promise.reject(new Error('wayluse RPC request too large'))
+    const header = Buffer.alloc(4)
+    header.writeUInt32LE(body.length)
+
     return new Promise<string>((resolve, reject) => {
       const socket = createConnection(this.socketPath)
       const chunks: Array<Buffer> = []
-      let settled = false
-      const fail = (err: Error) => {
-        if (settled) return
-        settled = true
+      let received = 0
+      let frameLength: number | undefined
+      const finish = (error: Error | null, output = '') => {
         socket.destroy()
-        reject(err)
+        if (error) reject(error)
+        else resolve(output)
       }
       socket.setTimeout(this.timeoutMs)
-      socket.once('connect', () => socket.write(`${line}\n`))
-      socket.on('data', (chunk: Buffer) => chunks.push(chunk))
+      socket.once('connect', () => socket.write(Buffer.concat([header, body])))
+      socket.on('data', (chunk: Buffer) => {
+        chunks.push(chunk)
+        received += chunk.length
+        if (frameLength === undefined && received >= 4) {
+          frameLength = Buffer.concat(chunks, received).readUInt32LE()
+          if (frameLength === 0 || frameLength > FRAME_LIMIT) {
+            finish(new Error('invalid wayluse RPC frame length'))
+            return
+          }
+        }
+        if (frameLength === undefined || received < frameLength + 4) return
+
+        try {
+          if (received !== frameLength + 4) throw new Error('unexpected trailing RPC data')
+          const message: unknown = JSON.parse(Buffer.concat(chunks, received).toString('utf8', 4))
+          if (
+            typeof message !== 'object' ||
+            message === null ||
+            !('jsonrpc' in message) ||
+            message.jsonrpc !== '2.0' ||
+            !('id' in message) ||
+            message.id !== 1
+          ) {
+            throw new Error('invalid wayluse RPC response envelope')
+          }
+          if ('error' in message) {
+            const { error } = message
+            if (
+              !('result' in message) &&
+              typeof error === 'object' &&
+              error !== null &&
+              'code' in error &&
+              Number.isInteger(error.code) &&
+              'message' in error &&
+              typeof error.message === 'string'
+            ) {
+              finish(null, `err ${error.message}\n`)
+              return
+            }
+          } else if ('result' in message) {
+            const { result } = message
+            if (
+              typeof result === 'object' &&
+              result !== null &&
+              'output' in result &&
+              typeof result.output === 'string'
+            ) {
+              finish(null, result.output)
+              return
+            }
+          }
+          throw new Error('invalid wayluse RPC response payload')
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error('invalid wayluse RPC response'))
+        }
+      })
       socket.once('timeout', () =>
-        fail(new Error(`wayluse ctl reply timed out after ${this.timeoutMs}ms`)),
+        finish(new Error(`wayluse ctl reply timed out after ${this.timeoutMs}ms`)),
       )
       socket.once('error', (err) =>
-        fail(new Error(`wayluse ctl socket ${this.socketPath}: ${err.message}`)),
+        finish(new Error(`wayluse ctl socket ${this.socketPath}: ${err.message}`)),
       )
-      socket.once('end', () => {
-        if (settled) return
-        settled = true
-        resolve(Buffer.concat(chunks).toString('utf8'))
-      })
-      socket.once('close', () => {
-        if (settled) return
-        settled = true
-        resolve(Buffer.concat(chunks).toString('utf8'))
-      })
+      socket.once('end', () => finish(new Error('incomplete wayluse RPC reply')))
     })
   }
 }

@@ -1,5 +1,6 @@
 #define main wayluse_main
 #include "../wayluse.c"
+#include "control_rpc_fixture.h"
 #undef main
 #include <assert.h>
 #include <sys/mman.h>
@@ -297,7 +298,7 @@ int main(void)
 		ev(conn.ds, 17, 0, cfg, sizeof(cfg)); /* configure popup 15 */
 		int sv[2];
 		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-		struct conn ctl = { .cfd = sv[0], .ufd = -1, .is_ctl = true };
+		struct conn ctl = test_ctl_connection(sv[0]);
 		char cmd[] = "click 7:6 200 40";
 		assert(ctl_process_ex(&conn, &ctl, cmd, out, sizeof(out)) == 2);
 		uint8_t wire[1024];
@@ -336,9 +337,9 @@ int main(void)
 		flush_one_step(&conn);
 		wn = drain_queue(&conn.to_cl, wire, sizeof(wire));
 		assert(wn == 0);
-		assert(conn.inj_head == NULL && ctl.dead);
+		assert(conn.inj_head == NULL && ctl.rpc_replied);
 		char reply[64] = { 0 };
-		assert(recv(sv[1], reply, sizeof(reply) - 1, 0) > 0);
+		test_ctl_read_reply(&ctl, sv[1], reply, sizeof(reply));
 		assert(!strncmp(reply, "ok", 2));
 		close(sv[0]);
 		close(sv[1]);
@@ -350,7 +351,7 @@ int main(void)
 		add_popup(conn.ds, 40, 41, 42, 8);
 		int sv[2];
 		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-		struct conn ctl = { .cfd = sv[0], .ufd = -1, .is_ctl = true };
+		struct conn ctl = test_ctl_connection(sv[0]);
 		char cmd[] = "click 7:6 200 40";
 		assert(ctl_process_ex(&conn, &ctl, cmd, out, sizeof(out)) == 2);
 		uint8_t wire[1024];
@@ -374,9 +375,9 @@ int main(void)
 		flush_one_step(&conn);
 		wn = drain_queue(&conn.to_cl, wire, sizeof(wire));
 		assert(wn == 0);
-		assert(conn.inj_head == NULL && ctl.dead);
+		assert(conn.inj_head == NULL && ctl.rpc_replied);
 		char reply[64] = { 0 };
-		assert(recv(sv[1], reply, sizeof(reply) - 1, 0) > 0);
+		test_ctl_read_reply(&ctl, sv[1], reply, sizeof(reply));
 		assert(!strncmp(reply, "ok", 2));
 		close(sv[0]);
 		close(sv[1]);
@@ -388,7 +389,7 @@ int main(void)
 		add_popup(conn.ds, 50, 51, 52, 8);
 		int sv[2];
 		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-		struct conn ctl = { .cfd = sv[0], .ufd = -1, .is_ctl = true };
+		struct conn ctl = test_ctl_connection(sv[0]);
 		char cmd[] = "click 7:6 200 40";
 		assert(ctl_process_ex(&conn, &ctl, cmd, out, sizeof(out)) == 2);
 		uint8_t wire[1024];
@@ -408,7 +409,7 @@ int main(void)
 		flush_one_step(&conn);
 		wn = drain_queue(&conn.to_cl, wire, sizeof(wire));
 		assert(wn == 0);
-		assert(conn.inj_head == NULL && ctl.dead);
+		assert(conn.inj_head == NULL && ctl.rpc_replied);
 		req(conn.ds, reused, 0, NULL, 0);
 		ev(conn.ds, 1, 1, &reused, 4);
 		close(sv[0]);
@@ -421,7 +422,7 @@ int main(void)
 		add_popup(conn.ds, 60, 61, 62, 8);
 		int sv[2];
 		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-		struct conn ctl = { .cfd = sv[0], .ufd = -1, .is_ctl = true };
+		struct conn ctl = test_ctl_connection(sv[0]);
 		char cmd[] = "click 7:6 200 40";
 		assert(ctl_process_ex(&conn, &ctl, cmd, out, sizeof(out)) == 2);
 		uint8_t wire[1024];
@@ -436,9 +437,9 @@ int main(void)
 			flush_one_step(&conn);
 		wn = drain_queue(&conn.to_cl, wire, sizeof(wire));
 		assert(wn == 0);
-		assert(conn.inj_head == NULL && ctl.dead);
+		assert(conn.inj_head == NULL && ctl.rpc_replied);
 		char reply[64] = { 0 };
-		assert(recv(sv[1], reply, sizeof(reply) - 1, 0) > 0);
+		test_ctl_read_reply(&ctl, sv[1], reply, sizeof(reply));
 		assert(!strncmp(reply, "ok", 2));
 		close(sv[0]);
 		close(sv[1]);
@@ -449,7 +450,7 @@ int main(void)
 		add_popup(conn.ds, 70, 71, 72, 8);
 		int sv[2];
 		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-		struct conn ctl = { .cfd = sv[0], .ufd = -1, .is_ctl = true };
+		struct conn ctl = test_ctl_connection(sv[0]);
 		char cmd[] = "key 7:6 esc";
 		assert(ctl_process_ex(&conn, &ctl, cmd, out, sizeof(out)) == 2);
 		uint8_t wire[1024];
@@ -468,9 +469,9 @@ int main(void)
 		flush_one_step(&conn); /* keyboard leave(70) dropped */
 		wn = drain_queue(&conn.to_cl, wire, sizeof(wire));
 		assert(wn == 0);
-		assert(conn.inj_head == NULL && ctl.dead);
+		assert(conn.inj_head == NULL && ctl.rpc_replied);
 		char reply[64] = { 0 };
-		assert(recv(sv[1], reply, sizeof(reply) - 1, 0) > 0);
+		test_ctl_read_reply(&ctl, sv[1], reply, sizeof(reply));
 		assert(!strcmp(reply, "ok\n"));
 		close(sv[0]);
 		close(sv[1]);

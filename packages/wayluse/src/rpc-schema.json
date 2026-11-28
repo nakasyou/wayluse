@@ -52,7 +52,8 @@
     "app": {
       "type": "string",
       "minLength": 1,
-      "description": "Wayluse window selector. Use conn:surface for an exact window or an app_id/title selector."
+      "description": "Wayluse window selector. Use conn:surface for an exact window or an app_id/title selector.",
+      "pattern": "^[^\\s\\u0000]+$"
     },
     "action": {
       "oneOf": [
@@ -67,7 +68,8 @@
                 },
                 "clickCount": {
                   "type": "integer",
-                  "minimum": 1
+                  "minimum": 1,
+                  "maximum": 2
                 },
                 "mouseButton": {
                   "enum": [0, 1, 2],
@@ -188,56 +190,6 @@
         {
           "properties": {
             "requestType": {
-              "const": "ComputerUseIPCListAppsRequest"
-            },
-            "request": {
-              "type": "object",
-              "maxProperties": 0
-            }
-          }
-        },
-        {
-          "properties": {
-            "requestType": {
-              "const": "ComputerUseIPCAppStartRequest"
-            },
-            "request": {
-              "type": "object",
-              "properties": {
-                "app": {
-                  "type": "string",
-                  "minLength": 1,
-                  "description": "Desktop application ID."
-                }
-              },
-              "required": ["app"],
-              "additionalProperties": false
-            }
-          }
-        },
-        {
-          "properties": {
-            "requestType": {
-              "const": "ComputerUseIPCAppGetSkyshotRequest"
-            },
-            "request": {
-              "type": "object",
-              "properties": {
-                "app": {
-                  "$ref": "#/$defs/app"
-                },
-                "disableDiff": {
-                  "type": "boolean"
-                }
-              },
-              "required": ["app"],
-              "additionalProperties": false
-            }
-          }
-        },
-        {
-          "properties": {
-            "requestType": {
               "const": "ComputerUseIPCAppPerformActionRequest"
             },
             "request": {
@@ -263,6 +215,31 @@
             "request": {
               "type": "object",
               "maxProperties": 0
+            }
+          }
+        },
+        {
+          "properties": {
+            "requestType": {
+              "const": "WayluseIPCCommandRequest"
+            },
+            "request": {
+              "type": "object",
+              "properties": {
+                "command": {
+                  "type": "string",
+                  "pattern": "^[^\\s\\u0000]+$"
+                },
+                "arguments": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[^\\r\\n\\u0000]*$"
+                  }
+                }
+              },
+              "required": ["command", "arguments"],
+              "additionalProperties": false
             }
           }
         }
@@ -333,7 +310,21 @@
           "$ref": "#/$defs/id"
         },
         "result": {
-          "description": "Result for the matching request ID. Ping uses the pingResult definition."
+          "oneOf": [
+            {
+              "$ref": "#/$defs/pingResult"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "output": {
+                  "type": "string"
+                }
+              },
+              "required": ["output"],
+              "additionalProperties": false
+            }
+          ]
         }
       },
       "required": ["jsonrpc", "id", "result"],

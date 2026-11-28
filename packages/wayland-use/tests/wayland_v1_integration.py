@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise a v1-only compositor and a client that never binds wl_shm."""
 import array
+import json
 import os
 import socket
 import struct
@@ -26,6 +27,36 @@ def bind(registry, name, interface, ident):
     padded = value + b"\0" * (-len(value) % 4)
     body = struct.pack("=II", name, len(value)) + padded + struct.pack("=II", 1, ident)
     return struct.pack("=II", registry, (8 + len(body)) << 16) + body
+
+
+def check_control_rpc(path):
+    version = "WayluseComputerUseIPC-1"
+
+    def exchange(body):
+        header = struct.pack("<I", len(body))
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(5)
+            client.connect(path)
+            for part in (header[:2], header[2:], body[:1], body[1:]):
+                if part:
+                    client.sendall(part)
+                    time.sleep(0.01)
+            client.shutdown(socket.SHUT_WR)
+            with client.makefile("rb") as stream:
+                size, = struct.unpack("<I", stream.read(4))
+                reply = json.loads(stream.read(size))
+                assert stream.read() == b""
+                return reply
+
+    ping = {
+        "jsonrpc": "2.0", "id": "ping-check", "method": "ping",
+        "params": {"clientApiVersion": version},
+    }
+    assert exchange(json.dumps(ping).encode()) == {
+        "jsonrpc": "2.0", "id": "ping-check",
+        "result": {"serverApiVersion": version},
+    }
+    assert exchange(b"{")["error"]["code"] == -32700
 
 
 def main(deferred=False):
@@ -169,9 +200,11 @@ def main(deferred=False):
         try:
             path = os.path.join(runtime, "proxy")
             for _ in range(200):
-                if os.path.exists(path):
+                if os.path.exists(path + ".ctl"):
                     break
                 time.sleep(0.01)
+            if not deferred:
+                check_control_rpc(path + ".ctl")
             client = socket.socket(socket.AF_UNIX)
             client.settimeout(10)
             client.connect(path)

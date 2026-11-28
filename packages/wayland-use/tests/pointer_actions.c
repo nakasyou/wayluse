@@ -1,5 +1,6 @@
 #define main wayluse_main
 #include "../wayluse.c"
+#include "control_rpc_fixture.h"
 #undef main
 #include <assert.h>
 
@@ -320,7 +321,7 @@ int main(void)
 	{
 		int sv[2];
 		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-		struct conn ctl = { .cfd = sv[0], .ufd = -1, .is_ctl = true };
+		struct conn ctl = test_ctl_connection(sv[0]);
 		char c1[] = "doubleclick 7:6 90 95";
 		assert(ctl_process_ex(&conn, &ctl, c1, out, sizeof(out)) == 2);
 
@@ -355,9 +356,9 @@ int main(void)
 		wn = drain_queue(&conn.to_cl, wire, sizeof(wire));
 		nev = parse_wire(wire, wn, evs, 128);
 		assert(count_op(evs, nev, 21, 1) == 1);
-		assert(conn.inj_head == NULL && ctl.dead);
+		assert(conn.inj_head == NULL && ctl.rpc_replied);
 		char reply[128] = { 0 };
-		assert(recv(sv[1], reply, sizeof(reply) - 1, 0) > 0);
+		test_ctl_read_reply(&ctl, sv[1], reply, sizeof(reply));
 		assert(!strncmp(reply, "ok", 2));
 		close(sv[0]);
 		close(sv[1]);
@@ -396,7 +397,7 @@ int main(void)
 		assert(ctl_process_ex(&conn, NULL, mkptr, out, sizeof(out)) == 1);
 		int sv[2];
 		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-		struct conn ctl = { .cfd = sv[0], .ufd = -1, .is_ctl = true };
+		struct conn ctl = test_ctl_connection(sv[0]);
 		char c1[] = "dnd 7:6 50 50 -10 -20 right --pointer 2";
 		assert(ctl_process_ex(&conn, &ctl, c1, out, sizeof(out)) == 2);
 
@@ -409,7 +410,7 @@ int main(void)
 			total += n;
 			steps++;
 		}
-		assert(steps >= 8 && ctl.dead);
+		assert(steps >= 8 && ctl.rpc_replied);
 		nev = parse_wire(all, total, evs, 128);
 		assert(count_op(evs, nev, 21, 0) == 1);
 		assert(count_op(evs, nev, 21, 3) == 2);
@@ -425,7 +426,7 @@ int main(void)
 		}
 		assert(last_x == -10 && last_y == -20);
 		char reply[128] = { 0 };
-		assert(recv(sv[1], reply, sizeof(reply) - 1, 0) > 0);
+		test_ctl_read_reply(&ctl, sv[1], reply, sizeof(reply));
 		assert(!strncmp(reply, "ok", 2));
 		close(sv[0]);
 		close(sv[1]);
@@ -438,7 +439,7 @@ int main(void)
 		add_popup(conn.ds, 40, 41, 42, 8);
 		int sv[2];
 		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-		struct conn ctl = { .cfd = sv[0], .ufd = -1, .is_ctl = true };
+		struct conn ctl = test_ctl_connection(sv[0]);
 		char c1[] = "dnd 7:6 30 40 90 100";
 		assert(ctl_process_ex(&conn, &ctl, c1, out, sizeof(out)) == 2);
 
@@ -465,9 +466,9 @@ int main(void)
 		for (int i = 0; i < nev; i++)
 			if (evs[i].op == 3)
 				assert(evs[i].args[3] == 0);
-		assert(ctl.dead);
+		assert(ctl.rpc_replied);
 		char reply[128] = { 0 };
-		assert(recv(sv[1], reply, sizeof(reply) - 1, 0) > 0);
+		test_ctl_read_reply(&ctl, sv[1], reply, sizeof(reply));
 		assert(!strncmp(reply, "ok", 2));
 		close(sv[0]);
 		close(sv[1]);
