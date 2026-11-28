@@ -163,11 +163,13 @@ jobs:
           git commit --allow-empty -m "Release v$VERSION"
           git tag -a "v$VERSION" -m "Release v$VERSION"
       - name: Publish native packages, then the CLI and Sky client
-        working-directory: artifacts
         run: |
-          npm publish "./wayluse-x64/nakasyou-wayluse-linux-x64-$VERSION.tgz" --access public
-          npm publish "./wayluse-arm64/nakasyou-wayluse-linux-arm64-$VERSION.tgz" --access public
-          npm publish "./wayluse-x64/wayluse-$VERSION.tgz" --access public
+          artifacts="$GITHUB_WORKSPACE/artifacts"
+          # Keep npm outside the pnpm workspace when publishing the tarballs.
+          cd "$RUNNER_TEMP"
+          npm publish "$artifacts/wayluse-x64/nakasyou-wayluse-linux-x64-$VERSION.tgz" --access public
+          npm publish "$artifacts/wayluse-arm64/nakasyou-wayluse-linux-arm64-$VERSION.tgz" --access public
+          npm publish "$artifacts/wayluse-x64/wayluse-$VERSION.tgz" --access public
       - name: Push the version commit and create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
