@@ -33,11 +33,11 @@ For the Sky-compatible JavaScript client, install the npm package and import fro
 
 ## Add the agent skill
 
-Paste this prompt into your coding agent. The [Wayluse skill](.agents/skills/wayluse/SKILL.md) includes setup instructions and references for both the CLI and Sky.
+Paste this prompt into your coding agent. The [Wayluse skill](skills/wayluse/SKILL.md) includes setup instructions and references for both the CLI and Sky.
 
 ```text
 Add the Wayluse skill from https://github.com/nakasyou/wayluse to my agent's skills directory.
-Copy the entire .agents/skills/wayluse directory, including SKILL.md and references/.
+Copy the entire skills/wayluse directory, including SKILL.md and references/.
 ```
 
 ## Run
