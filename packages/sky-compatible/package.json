@@ -1,0 +1,36 @@
+{
+  "name": "@repo/sky-compatible",
+  "version": "0.1.0",
+  "description": "@oai/sky compatible computer-use client for Linux/Wayland backed by wayluse",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nakasyou/wayluse.git",
+    "directory": "packages/sky-compatible"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "main": "./dist/index.mjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.mts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "import": "./dist/index.mjs"
+    }
+  },
+  "scripts": {
+    "build": "vp pack",
+    "check": "vp check",
+    "format": "vp fmt . --write",
+    "test": "vp test run",
+    "prepublishOnly": "vp check && vp pack"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}

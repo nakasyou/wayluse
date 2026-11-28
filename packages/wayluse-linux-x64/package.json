@@ -1,0 +1,32 @@
+{
+  "name": "@nakasyou/wayluse-linux-x64",
+  "version": "0.1.0",
+  "description": "Wayluse native executable for Linux x64 (glibc)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nakasyou/wayluse.git",
+    "directory": "packages/wayluse-linux-x64"
+  },
+  "files": [
+    "dist/wayluse"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "exports": {
+    "./bin": "./dist/wayluse"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "prepack": "node -e \"if (process.platform !== 'linux' || process.arch !== require('./package.json').cpu[0]) throw new Error('Build this package on its target Linux architecture')\" && cargo build --release --locked --manifest-path ../wayluse/Cargo.toml --target-dir ../wayluse/target && install -Dm755 ../wayluse/target/release/wayluse dist/wayluse"
+  }
+}

@@ -1,0 +1,179 @@
+name: Publish wayluse
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump from the latest npm release
+        required: true
+        type: choice
+        options:
+          - major
+          - minor
+          - patch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-wayluse
+
+jobs:
+  version:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.23.0
+      - name: Calculate and apply the release version
+        id: bump
+        env:
+          BUMP: ${{ inputs.bump }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "Run this workflow from the default branch." >&2
+            exit 1
+          fi
+          package_name="$(node -p 'require("./packages/wayluse/package.json").name')"
+          latest="$(cd "$RUNNER_TEMP" && npm view "$package_name" version)"
+          version="$(node .github/scripts/bump-wayluse.mjs "$latest" "$BUMP")"
+          if git show-ref --verify --quiet "refs/tags/v$version"; then
+            echo "Tag v$version already exists." >&2
+            exit 1
+          fi
+          cargo generate-lockfile --manifest-path packages/wayluse/Cargo.toml
+          pnpm install --lockfile-only --ignore-scripts
+          git diff --binary > "$RUNNER_TEMP/wayluse-version.patch"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wayluse-version
+          path: ${{ runner.temp }}/wayluse-version.patch
+          if-no-files-found: error
+
+  pack:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+            interpreter: /lib64/ld-linux-x86-64.so.2
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+            interpreter: /lib/ld-linux-aarch64.so.1
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.23.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: wayluse-version
+          path: ${{ runner.temp }}
+      - run: |
+          if [[ -s "$RUNNER_TEMP/wayluse-version.patch" ]]; then
+            git apply "$RUNNER_TEMP/wayluse-version.patch"
+          fi
+      - run: pnpm install --frozen-lockfile
+      - name: Pack and test on ${{ matrix.arch }}
+        env:
+          WAYLUSE_ARCH: ${{ matrix.arch }}
+          WAYLUSE_INTERPRETER: ${{ matrix.interpreter }}
+        run: |
+          node -e 'const main = require("./packages/wayluse/package.json"); const native = require("./packages/wayluse-linux-" + process.env.WAYLUSE_ARCH + "/package.json"); if (main.version !== native.version || main.optionalDependencies[native.name] !== native.version) throw new Error("CLI and native package versions must match")'
+          workspace="$PWD"
+          mkdir artifacts
+          (
+            cd "packages/wayluse-linux-$WAYLUSE_ARCH"
+            npm pack --pack-destination "$workspace/artifacts"
+            readelf -l dist/wayluse | grep -F "[Requesting program interpreter: $WAYLUSE_INTERPRETER]"
+          )
+          (
+            cd packages/wayluse
+            npm run check
+            pnpm pack --pack-destination "$workspace/artifacts"
+          )
+          scratch="$(mktemp -d)"
+          cd "$scratch"
+          npm install --prefix "$scratch" "$workspace"/artifacts/*.tgz
+          ./node_modules/.bin/wayluse --help
+          node --input-type=module -e 'import { createWayluseClient } from "wayluse/sky"; if (typeof createWayluseClient !== "function") process.exit(1)'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wayluse-${{ matrix.arch }}
+          path: artifacts/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: [version, pack]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Prepare the release commit and tag
+        run: |
+          git fetch origin "$DEFAULT_BRANCH" --tags
+          if [[ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "The default branch advanced. Run the release again from its new tip." >&2
+            exit 1
+          fi
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs'
+          const manifest = JSON.parse(readFileSync('packages/wayluse/package.json', 'utf8'))
+          const version = process.env.VERSION
+          for (const name of [manifest.name, ...Object.keys(manifest.optionalDependencies)]) {
+            const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/${version}`)
+            if (response.ok) throw new Error(`${name}@${version} already exists on npm`)
+            if (response.status !== 404) throw new Error(`npm lookup for ${name} failed: HTTP ${response.status}`)
+          }
+          JS
+          patch=artifacts/wayluse-version/wayluse-version.patch
+          if [[ -s "$patch" ]]; then
+            git apply --index "$patch"
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --allow-empty -m "Release v$VERSION"
+          git tag -a "v$VERSION" -m "Release v$VERSION"
+      - name: Publish native packages, then the CLI and Sky client
+        working-directory: artifacts
+        run: |
+          npm publish "./wayluse-x64/nakasyou-wayluse-linux-x64-$VERSION.tgz" --access public
+          npm publish "./wayluse-arm64/nakasyou-wayluse-linux-arm64-$VERSION.tgz" --access public
+          npm publish "./wayluse-x64/wayluse-$VERSION.tgz" --access public
+      - name: Push the version commit and create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git push --atomic origin "HEAD:refs/heads/$DEFAULT_BRANCH" "refs/tags/v$VERSION"
+          gh release create "v$VERSION" --verify-tag --generate-notes \
+            "artifacts/wayluse-x64/wayluse-$VERSION.tgz" \
+            "artifacts/wayluse-x64/nakasyou-wayluse-linux-x64-$VERSION.tgz" \
+            "artifacts/wayluse-arm64/nakasyou-wayluse-linux-arm64-$VERSION.tgz"

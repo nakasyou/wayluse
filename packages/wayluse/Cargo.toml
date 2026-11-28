@@ -1,0 +1,8 @@
+[package]
+name = "wayluse"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "wayluse"
+path = "src/main.rs"

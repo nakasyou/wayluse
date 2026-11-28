@@ -1,0 +1,4 @@
+{
+  "extends": "./wayluse/tsconfig.json",
+  "include": ["wayluse/src/**/*.ts", "sky-compatible/src/**/*.ts"]
+}

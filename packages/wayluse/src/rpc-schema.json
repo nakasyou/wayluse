@@ -1,0 +1,370 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Wayluse Computer Use JSON-RPC",
+  "description": "One decoded JSON-RPC 2.0 request or response for Wayluse.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/pingRequest"
+    },
+    {
+      "$ref": "#/$defs/operationRequest"
+    },
+    {
+      "$ref": "#/$defs/successResponse"
+    },
+    {
+      "$ref": "#/$defs/errorResponse"
+    }
+  ],
+  "$defs": {
+    "apiVersion": {
+      "const": "WayluseComputerUseIPC-1"
+    },
+    "id": {
+      "type": ["string", "integer", "null"]
+    },
+    "point": {
+      "description": "Window-relative logical coordinates [x, y].",
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "coordinateTarget": {
+      "type": "object",
+      "properties": {
+        "coordinate": {
+          "type": "object",
+          "properties": {
+            "_0": {
+              "$ref": "#/$defs/point"
+            }
+          },
+          "required": ["_0"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["coordinate"],
+      "additionalProperties": false
+    },
+    "app": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Wayluse window selector. Use conn:surface for an exact window or an app_id/title selector."
+    },
+    "action": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "click": {
+              "type": "object",
+              "properties": {
+                "at": {
+                  "$ref": "#/$defs/coordinateTarget"
+                },
+                "clickCount": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "mouseButton": {
+                  "enum": [0, 1, 2],
+                  "description": "Left, right, and middle respectively."
+                }
+              },
+              "required": ["at", "clickCount", "mouseButton"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["click"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "drag": {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "$ref": "#/$defs/point"
+                },
+                "to": {
+                  "$ref": "#/$defs/point"
+                }
+              },
+              "required": ["from", "to"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["drag"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scroll": {
+              "type": "object",
+              "properties": {
+                "at": {
+                  "$ref": "#/$defs/coordinateTarget"
+                },
+                "direction": {
+                  "enum": ["up", "down", "left", "right"]
+                },
+                "pages": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              },
+              "required": ["at", "direction", "pages"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["scroll"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "pressKey": {
+              "type": "object",
+              "properties": {
+                "_0": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": ["_0"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["pressKey"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "object",
+              "properties": {
+                "_0": {
+                  "type": "string"
+                }
+              },
+              "required": ["_0"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["type"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "requestParams": {
+      "type": "object",
+      "properties": {
+        "clientApiVersion": {
+          "$ref": "#/$defs/apiVersion"
+        },
+        "requestType": {
+          "type": "string"
+        },
+        "request": {
+          "type": "object"
+        },
+        "deadlineUnixMilliseconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "codexTurnMetadata": {
+          "type": "object"
+        }
+      },
+      "required": ["clientApiVersion", "requestType", "request"],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "requestType": {
+              "const": "ComputerUseIPCListAppsRequest"
+            },
+            "request": {
+              "type": "object",
+              "maxProperties": 0
+            }
+          }
+        },
+        {
+          "properties": {
+            "requestType": {
+              "const": "ComputerUseIPCAppStartRequest"
+            },
+            "request": {
+              "type": "object",
+              "properties": {
+                "app": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Desktop application ID."
+                }
+              },
+              "required": ["app"],
+              "additionalProperties": false
+            }
+          }
+        },
+        {
+          "properties": {
+            "requestType": {
+              "const": "ComputerUseIPCAppGetSkyshotRequest"
+            },
+            "request": {
+              "type": "object",
+              "properties": {
+                "app": {
+                  "$ref": "#/$defs/app"
+                },
+                "disableDiff": {
+                  "type": "boolean"
+                }
+              },
+              "required": ["app"],
+              "additionalProperties": false
+            }
+          }
+        },
+        {
+          "properties": {
+            "requestType": {
+              "const": "ComputerUseIPCAppPerformActionRequest"
+            },
+            "request": {
+              "type": "object",
+              "properties": {
+                "app": {
+                  "$ref": "#/$defs/app"
+                },
+                "action": {
+                  "$ref": "#/$defs/action"
+                }
+              },
+              "required": ["app", "action"],
+              "additionalProperties": false
+            }
+          }
+        },
+        {
+          "properties": {
+            "requestType": {
+              "const": "WayluseIPCListWindowsRequest"
+            },
+            "request": {
+              "type": "object",
+              "maxProperties": 0
+            }
+          }
+        }
+      ]
+    },
+    "pingRequest": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "method": {
+          "const": "ping"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "clientApiVersion": {
+              "$ref": "#/$defs/apiVersion"
+            }
+          },
+          "required": ["clientApiVersion"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["jsonrpc", "id", "method", "params"],
+      "additionalProperties": false
+    },
+    "operationRequest": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "method": {
+          "const": "request"
+        },
+        "params": {
+          "$ref": "#/$defs/requestParams"
+        }
+      },
+      "required": ["jsonrpc", "id", "method", "params"],
+      "additionalProperties": false
+    },
+    "pingResult": {
+      "type": "object",
+      "properties": {
+        "serverApiVersion": {
+          "$ref": "#/$defs/apiVersion"
+        }
+      },
+      "required": ["serverApiVersion"],
+      "additionalProperties": false
+    },
+    "successResponse": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "result": {
+          "description": "Result for the matching request ID. Ping uses the pingResult definition."
+        }
+      },
+      "required": ["jsonrpc", "id", "result"],
+      "additionalProperties": false
+    },
+    "errorResponse": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "integer"
+            },
+            "message": {
+              "type": "string"
+            },
+            "data": {}
+          },
+          "required": ["code", "message"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["jsonrpc", "id", "error"],
+      "additionalProperties": false
+    }
+  }
+}
