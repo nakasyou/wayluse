@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "wayluse": "cargo run --quiet --locked --manifest-path packages/wayluse/Cargo.toml --",
     "ready": "vp check && vp run -r test && vp run -r build"
   },
   "devDependencies": {
