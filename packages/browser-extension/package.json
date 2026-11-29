@@ -1,0 +1,22 @@
+{
+  "name": "@repo/browser-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MV3 Chrome extension implementing the wayluse browser bridge protocol (ChatGPT/Codex-compatible)",
+  "type": "module",
+  "scripts": {
+    "dev": "wxt",
+    "build": "wxt build",
+    "postinstall": "wxt prepare",
+    "check": "vp check",
+    "format": "vp fmt . --write",
+    "test": "vp test run"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.1.28",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vite-plus": "catalog:",
+    "wxt": "^0.21.5"
+  }
+}

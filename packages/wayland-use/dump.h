@@ -48,6 +48,8 @@ struct dump_target {
 	int npopups;
 	int nkeymap;       /* inverted keymap entries (0 = none seen) */
 	uint32_t shotbuf;  /* shm buffer committed to the target surface */
+	int has_geom;
+	int32_t geom_x, geom_y, geom_w, geom_h;
 };
 
 struct dump_state *dump_new(int conn_id, int quiet);

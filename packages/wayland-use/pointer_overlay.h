@@ -38,7 +38,8 @@ int pointer_overlay_reparent(struct pointer_overlay *, struct wayland_events *,
 int pointer_overlay_resurface(struct pointer_overlay *, struct wayland_events *,
 			      uint32_t parent, overlay_send_fn, void *);
 int pointer_overlay_draw(struct pointer_overlay *, struct wayland_events *,
-			 int x, int y, double heading, overlay_send_fn, void *);
+			 int x, int y, double heading, double stretch,
+			 overlay_send_fn, void *);
 int pointer_overlay_needs_rebase(const struct pointer_overlay *, int x, int y);
 int pointer_overlay_release(struct pointer_overlay *, struct wayland_events *,
 			    overlay_send_fn, void *);

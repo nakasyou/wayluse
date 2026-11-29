@@ -1,5 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../atspi_client.h"
@@ -7,8 +10,13 @@
 
 int main(void)
 {
-	struct atspi_client *client = atspi_client_new();
+	struct atspi_client *client;
 
+	unsetenv("AT_SPI_BUS_ADDRESS");
+	setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/atspi-nonexistent-test.sock", 1);
+	unsetenv("XDG_RUNTIME_DIR");
+
+	client = atspi_client_new();
 	assert(client != NULL);
 	assert(strcmp(atspi_client_backend(client), "unavailable") == 0);
 	assert(atspi_client_list_applications(client) == ATSPI_ERR_UNAVAILABLE);

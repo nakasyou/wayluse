@@ -563,6 +563,7 @@ struct objent {
 	int proxy_geom_managed; /* xdg_surface: proxy maintains set_window_geometry */
 	int proxy_geom_w;       /* xdg_surface: last proxy-sent window geometry width */
 	int proxy_geom_h;       /* xdg_surface: last proxy-sent window geometry height */
+	int32_t geom_x, geom_y, geom_w, geom_h; /* xdg_surface client geometry */
 	char *app_id;           /* xdg_toplevel */
 	char *title;            /* xdg_toplevel */
 };
@@ -1529,6 +1530,10 @@ static void dump_message(struct dump_state *ds, int dir, uint32_t oid,
 			   !strcmp(e->name, "xdg_surface") && blen >= 16) {
 			e->client_set_geom = 1;
 			e->proxy_geom_managed = 0;
+			e->geom_x = (int32_t)le32(b);
+			e->geom_y = (int32_t)le32(b + 4);
+			e->geom_w = (int32_t)le32(b + 8);
+			e->geom_h = (int32_t)le32(b + 12);
 		} else if (!strcmp(m->name, "set_buffer_transform") &&
 			   !strcmp(e->name, "wl_surface") && blen >= 4) {
 			e->buf_transform = le32(b);
@@ -1891,6 +1896,10 @@ static void fill_target_base(struct dump_state *ds, struct dump_target *t)
 	t->nkeymap = ds->nkm;
 }
 
+static struct objent *obj_find_xdg_surface(struct dump_state *ds, uint32_t surf);
+static int surface_logical_size(struct dump_state *ds, uint32_t surf,
+				int *ow, int *oh);
+
 static void fill_target_toplevel(struct dump_state *ds, struct objent *e,
 				 int is_latest, struct dump_target *t)
 {
@@ -1899,6 +1908,22 @@ static void fill_target_toplevel(struct dump_state *ds, struct objent *e,
 	struct objent *se = obj_find(ds, e->aux);
 	if (se)
 		t->shotbuf = se->aux2;
+	struct objent *xs = obj_find_xdg_surface(ds, e->aux);
+	if (xs && xs->client_set_geom) {
+		t->has_geom = 1;
+		t->geom_x = xs->geom_x;
+		t->geom_y = xs->geom_y;
+		t->geom_w = xs->geom_w;
+		t->geom_h = xs->geom_h;
+	} else {
+		int lw = 0, lh = 0;
+		if (surface_logical_size(ds, e->aux, &lw, &lh)) {
+			t->geom_x = 0;
+			t->geom_y = 0;
+			t->geom_w = lw;
+			t->geom_h = lh;
+		}
+	}
 	if (e->app_id)
 		snprintf(t->app_id, sizeof(t->app_id), "%s", e->app_id);
 	if (e->title)

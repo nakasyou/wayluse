@@ -63,9 +63,46 @@ fn main() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => panic!("could not remove previous native archive: {error}"),
     }
-    run(Command::new(ar).arg("crs").arg(archive).args(objects));
+    run(Command::new(&ar).arg("crs").arg(archive).args(objects));
+
+    const ATSPI: &str = "../at-spi";
+    for entry in fs::read_dir(ATSPI).expect("could not list at-spi headers") {
+        let path = entry.expect("could not read at-spi directory entry").path();
+        if path.extension().is_some_and(|ext| ext == "h") {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    let atspi_sources = [
+        "atspi_bus",
+        "atspi_role",
+        "atspi_state",
+        "atspi_error",
+        "atspi_node",
+        "atspi_dbus",
+        "atspi_client",
+        "atspi_convert",
+    ];
+    let mut atspi_objects = Vec::new();
+    for name in atspi_sources {
+        let source = format!("{ATSPI}/{name}.c");
+        println!("cargo:rerun-if-changed={source}");
+        let object = out.join(format!("{name}.o"));
+        let mut compile = Command::new(&cc);
+        compile.args(["-O2", "-Wall", "-Wextra", "-Wpedantic", "-fPIC", "-I", ATSPI]);
+        run(compile.arg("-c").arg(source).arg("-o").arg(&object));
+        atspi_objects.push(object);
+    }
+    let atspi_archive = out.join("libatspi_native.a");
+    match fs::remove_file(&atspi_archive) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("could not remove previous at-spi archive: {error}"),
+    }
+    run(Command::new(&ar).arg("crs").arg(atspi_archive).args(atspi_objects));
+
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=wayluse_native");
+    println!("cargo:rustc-link-lib=static=atspi_native");
     println!("cargo:rustc-link-lib=m");
     println!("cargo:rustc-link-lib=dl");
 }

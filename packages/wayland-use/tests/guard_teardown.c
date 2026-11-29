@@ -43,14 +43,14 @@ int main(void)
 	assert(transaction.to_up.head && transaction.events.globals_bound);
 	queue_free(&transaction.to_up);
 	transaction.to_up.bytes = MAX_QUEUE_BYTES - 16;
-	assert(!overlay_draw_transactional(&transaction, &transaction.overlays[0], 8000, 100, 0));
+	assert(!overlay_draw_transactional(&transaction, &transaction.overlays[0], 8000, 100, 0, 0));
 	assert(!transaction.to_up.head && !transaction.overlays[0].origin_x);
 	assert(!transaction.overlays[0].had_old[0] && transaction.events.buffer_released[0]);
 	for (int y = 0; y < 180; y++)
 		for (int x = 2000; x < 2120; x++)
 			assert(!transaction.overlays[0].pixels[0][y * 4096 + x]);
 	transaction.to_up.bytes = 0;
-	assert(overlay_draw_transactional(&transaction, &transaction.overlays[0], 8000, 100, 0) == 1);
+	assert(overlay_draw_transactional(&transaction, &transaction.overlays[0], 8000, 100, 0, 0) == 1);
 	assert(transaction.to_up.head && transaction.overlays[0].origin_x == 5952);
 	queue_free(&transaction.to_up);
 	transaction.overlays[0].target_set = 1;

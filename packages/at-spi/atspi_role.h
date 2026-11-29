@@ -1,6 +1,8 @@
 #ifndef ATSPI_ROLE_H
 #define ATSPI_ROLE_H
 
+#include <stdint.h>
+
 /* AT-SPI role ids. Numeric values follow at-spi2-core (atspi-role.h).
  * Only the stable core range is enumerated; unknown wire ids map to
  * ATSPI_ROLE_UNKNOWN so new roles pass through without breaking
@@ -88,14 +90,29 @@ typedef enum atspi_role {
 	ATSPI_ROLE_CHART = 78,
 	ATSPI_ROLE_NOTIFICATION = 79,
 	ATSPI_ROLE_SECTION = 80,
-	ATSPI_ROLE_LAST = 81
+	ATSPI_ROLE_DOCUMENT_WEB = 81,
+	ATSPI_ROLE_HEADING = 82,
+	ATSPI_ROLE_LINK = 83,
+	ATSPI_ROLE_FORM = 84,
+	ATSPI_ROLE_TREE_ITEM = 85,
+	ATSPI_ROLE_LAST = 86
 } atspi_role_t;
 
 /* Lowercase role name, e.g. "push_button". Never NULL. */
 const char *atspi_role_name(atspi_role_t role);
 
-/* Map a numeric wire id to a role; unknown ids become UNKNOWN. */
+/* Map a numeric id (matching this enum) to a role; unknown ids become UNKNOWN. */
 atspi_role_t atspi_role_from_id(int id);
+
+/* Map a D-Bus wire Accessible.GetRole() integer to an atspi_role_t. */
+atspi_role_t atspi_role_from_wire_id(uint32_t wire_id);
+
+/* Map a D-Bus Accessible.GetRoleName() string (e.g. "push button", "document web")
+ * to an atspi_role_t; returns ATSPI_ROLE_UNKNOWN if unrecognized. */
+atspi_role_t atspi_role_from_name(const char *role_name);
+
+/* Non-zero when the role / role_name represents an embedded browser/WebView DOM container. */
+int atspi_role_is_web_container(atspi_role_t role, const char *role_name);
 
 /* Numeric id of a role, or -1 when out of range. */
 int atspi_role_to_id(atspi_role_t role);

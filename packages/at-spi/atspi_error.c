@@ -28,7 +28,7 @@ const char *atspi_err_message(atspi_err_t err)
 	case ATSPI_OK:
 		return "ok";
 	case ATSPI_ERR_UNAVAILABLE:
-		return "AT-SPI is not available: no D-Bus backend is configured yet";
+		return "AT-SPI bus is not available";
 	case ATSPI_ERR_TIMEOUT:
 		return "AT-SPI request timed out";
 	case ATSPI_ERR_NOT_FOUND:

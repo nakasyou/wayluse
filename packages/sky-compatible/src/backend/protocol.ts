@@ -1,21 +1,24 @@
-import { createConnection } from 'node:net'
-import { join } from 'node:path'
-
-const API_VERSION = 'WayluseComputerUseIPC-1'
-const FRAME_LIMIT = 128 * 1024
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /** Command interface used by the Sky backend and injected transports. */
 export type WayluseTransport = {
   command(line: string): Promise<string>
+  request?<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>
 }
 
 export type WayluseClientOptions = {
-  /** Explicit ctl socket path. Overrides every other resolution step. */
+  /** Explicit ctl socket path passed to `wayluse connect --socket`. */
   socketPath?: string
   /** Socket name (default "wayluse"); resolved to $XDG_RUNTIME_DIR/<name>.ctl. */
   socketName?: string
   /** Reply timeout in milliseconds (default 30000). */
   timeoutMs?: number
+  /** Explicit `wayluse` binary path (overrides WAYLUSE_BIN / bundled binary). */
+  wayluseBin?: string
 }
 
 export function resolveSocketPath(
@@ -29,153 +32,290 @@ export function resolveSocketPath(
   return join(dir, `${options.socketName ?? 'wayluse'}.ctl`)
 }
 
-function commandPayload(line: string) {
-  if (line === 'list') return { requestType: 'WayluseIPCListWindowsRequest', request: {} }
-  const [command, ...args] = line.split(' ')
-  const [app, x, y, button, ...extra] = args
-  if (
-    (command === 'click' || command === 'doubleclick') &&
-    app &&
-    !/\s/.test(app) &&
-    x !== undefined &&
-    y !== undefined &&
-    /^[+-]?\d+$/.test(x) &&
-    /^[+-]?\d+$/.test(y) &&
-    extra.length === 0
-  ) {
-    const point = [Number(x), Number(y)]
-    const mouseButton = ['left', 'right', 'middle'].indexOf(button?.toLowerCase() ?? 'left')
-    if (mouseButton >= 0 && point.every((n) => n >= -2147483648 && n <= 2147483647)) {
-      return {
-        requestType: 'ComputerUseIPCAppPerformActionRequest',
-        request: {
-          app,
-          action: {
-            click: {
-              at: { coordinate: { _0: point } },
-              clickCount: command === 'click' ? 1 : 2,
-              mouseButton,
-            },
-          },
-        },
-      }
-    }
+export function resolveWayluseBin(override?: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (override) return override
+  if (env.WAYLUSE_BIN) return env.WAYLUSE_BIN
+
+  // Check workspace build output relative to this module (dev / test runs).
+  const here = dirname(fileURLToPath(import.meta.url))
+  const candidates = [
+    resolve(here, '../../../wayluse/target/debug/wayluse'),
+    resolve(here, '../../../wayluse/target/release/wayluse'),
+    resolve(here, '../../wayluse/target/debug/wayluse'),
+    resolve(here, '../../wayluse/target/release/wayluse'),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
   }
-  if (app && !/\s/.test(app) && x) {
-    const action =
-      command === 'key' && y === undefined && !/\s/.test(x)
-        ? { pressKey: { _0: x } }
-        : command === 'type'
-          ? { type: { _0: args.slice(1).join(' ') } }
-          : undefined
-    if (action)
-      return { requestType: 'ComputerUseIPCAppPerformActionRequest', request: { app, action } }
+
+  try {
+    const req = createRequire(import.meta.url)
+    return req.resolve(`@nakasyou/wayluse-linux-${process.arch}/bin`)
+  } catch {
+    return 'wayluse'
   }
-  return { requestType: 'WayluseIPCCommandRequest', request: { command, arguments: args } }
 }
 
-/** Wayluse ctl-socket client speaking framed JSON-RPC. */
+export class JsonRpcError extends Error {
+  readonly code: number
+  readonly data?: unknown
+
+  constructor(code: number, message: string, data?: unknown) {
+    super(message)
+    this.name = 'JsonRpcError'
+    this.code = code
+    this.data = data
+  }
+}
+
+interface PendingRpc {
+  resolve: (value: unknown) => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+/**
+ * Wayluse client speaking NDJSON JSON-RPC 2.0 exclusively over a spawned
+ * `wayluse connect` child process (stdin/stdout) — never directly touching IPC
+ * sockets from JS/TS.
+ */
 export class WayluseClient implements WayluseTransport {
   readonly socketPath: string
+  readonly wayluseBin: string
+  private readonly socketName?: string
+  private readonly explicitSocketPath?: string
   private readonly timeoutMs: number
 
+  private child: ChildProcessWithoutNullStreams | undefined
+  private nextId = 1
+  private buf = ''
+  private stderrBuf = ''
+  private pending = new Map<number, PendingRpc>()
+  private listeners = new Map<string, Set<(params: unknown) => void>>()
+  private closed = false
+
   constructor(options: WayluseClientOptions = {}) {
+    this.explicitSocketPath = options.socketPath
+    this.socketName = options.socketName
     this.socketPath = resolveSocketPath(options)
     this.timeoutMs = options.timeoutMs ?? 30_000
+    this.wayluseBin = resolveWayluseBin(options.wayluseBin)
   }
 
-  command(line: string): Promise<string> {
-    const body = Buffer.from(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'request',
-        params: {
-          clientApiVersion: API_VERSION,
-          ...commandPayload(line),
-        },
-      }),
-    )
-    if (body.length > FRAME_LIMIT) return Promise.reject(new Error('wayluse RPC request too large'))
-    const header = Buffer.alloc(4)
-    header.writeUInt32LE(body.length)
+  private setChildRef(active: boolean): void {
+    const c = this.child as
+      | (ChildProcessWithoutNullStreams & {
+          ref?: () => void
+          unref?: () => void
+        })
+      | undefined
+    if (!c) return
+    const streams = [c, c.stdin, c.stdout, c.stderr] as Array<{
+      ref?: () => void
+      unref?: () => void
+    }>
+    for (const s of streams) {
+      if (active) s.ref?.()
+      else s.unref?.()
+    }
+  }
 
-    return new Promise<string>((resolve, reject) => {
-      const socket = createConnection(this.socketPath)
-      const chunks: Array<Buffer> = []
-      let received = 0
-      let frameLength: number | undefined
-      const finish = (error: Error | null, output = '') => {
-        socket.destroy()
-        if (error) reject(error)
-        else resolve(output)
-      }
-      socket.setTimeout(this.timeoutMs)
-      socket.once('connect', () => socket.write(Buffer.concat([header, body])))
-      socket.on('data', (chunk: Buffer) => {
-        chunks.push(chunk)
-        received += chunk.length
-        if (frameLength === undefined && received >= 4) {
-          frameLength = Buffer.concat(chunks, received).readUInt32LE()
-          if (frameLength === 0 || frameLength > FRAME_LIMIT) {
-            finish(new Error('invalid wayluse RPC frame length'))
-            return
-          }
-        }
-        if (frameLength === undefined || received < frameLength + 4) return
+  private updateRefState(): void {
+    const keepAlive = this.pending.size > 0 || this.listeners.size > 0
+    this.setChildRef(keepAlive)
+  }
 
-        try {
-          if (received !== frameLength + 4) throw new Error('unexpected trailing RPC data')
-          const message: unknown = JSON.parse(Buffer.concat(chunks, received).toString('utf8', 4))
-          if (
-            typeof message !== 'object' ||
-            message === null ||
-            !('jsonrpc' in message) ||
-            message.jsonrpc !== '2.0' ||
-            !('id' in message) ||
-            message.id !== 1
-          ) {
-            throw new Error('invalid wayluse RPC response envelope')
-          }
-          if ('error' in message) {
-            const { error } = message
-            if (
-              !('result' in message) &&
-              typeof error === 'object' &&
-              error !== null &&
-              'code' in error &&
-              Number.isInteger(error.code) &&
-              'message' in error &&
-              typeof error.message === 'string'
-            ) {
-              finish(null, `err ${error.message}\n`)
-              return
-            }
-          } else if ('result' in message) {
-            const { result } = message
-            if (
-              typeof result === 'object' &&
-              result !== null &&
-              'output' in result &&
-              typeof result.output === 'string'
-            ) {
-              finish(null, result.output)
-              return
-            }
-          }
-          throw new Error('invalid wayluse RPC response payload')
-        } catch (error) {
-          finish(error instanceof Error ? error : new Error('invalid wayluse RPC response'))
-        }
-      })
-      socket.once('timeout', () =>
-        finish(new Error(`wayluse ctl reply timed out after ${this.timeoutMs}ms`)),
-      )
-      socket.once('error', (err) =>
-        finish(new Error(`wayluse ctl socket ${this.socketPath}: ${err.message}`)),
-      )
-      socket.once('end', () => finish(new Error('incomplete wayluse RPC reply')))
+  private ensureProcess(): ChildProcessWithoutNullStreams {
+    if (this.closed) {
+      throw new Error('WayluseClient is closed')
+    }
+    if (this.child && this.child.exitCode === null && !this.child.killed) {
+      return this.child
+    }
+
+    const args = ['connect']
+    if (this.explicitSocketPath) {
+      args.push('--socket', this.explicitSocketPath)
+    } else if (this.socketName) {
+      args.push('-n', this.socketName)
+    }
+
+    const child = spawn(this.wayluseBin, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: process.env,
     })
+    this.child = child
+    this.buf = ''
+    this.stderrBuf = ''
+
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      this.buf += chunk
+      for (;;) {
+        const nl = this.buf.indexOf('\n')
+        if (nl < 0) break
+        const line = this.buf.slice(0, nl).trim()
+        this.buf = this.buf.slice(nl + 1)
+        if (!line) continue
+        this.handleLine(line)
+      }
+    })
+
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => {
+      this.stderrBuf += chunk
+      if (this.stderrBuf.length > 8192) {
+        this.stderrBuf = this.stderrBuf.slice(-8192)
+      }
+    })
+
+    const failAll = (reason: string) => {
+      this.child = undefined
+      for (const [id, p] of this.pending) {
+        clearTimeout(p.timer)
+        p.reject(new Error(reason))
+        this.pending.delete(id)
+      }
+    }
+
+    child.once('error', (err) => {
+      failAll(`failed to start ${this.wayluseBin} connect: ${err.message}`)
+    })
+
+    child.once('close', (code, signal) => {
+      const detail = this.stderrBuf.trim()
+      const why = detail ? detail : `wayluse connect exited (${code ?? signal ?? 'closed'})`
+      failAll(why)
+    })
+
+    this.updateRefState()
+    return child
+  }
+
+  private handleLine(line: string): void {
+    let msg: unknown
+    try {
+      msg = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (typeof msg !== 'object' || msg === null) return
+    const obj = msg as {
+      id?: number
+      method?: string
+      params?: unknown
+      result?: unknown
+      error?: { code?: number; message?: string; data?: unknown }
+    }
+
+    if (typeof obj.method === 'string' && obj.id === undefined) {
+      const set = this.listeners.get(obj.method)
+      if (set) {
+        for (const fn of set) fn(obj.params)
+      }
+      return
+    }
+
+    if (typeof obj.id !== 'number') return
+    const p = this.pending.get(obj.id)
+    if (!p) return
+    this.pending.delete(obj.id)
+    clearTimeout(p.timer)
+    this.updateRefState()
+
+    if (obj.error) {
+      p.reject(
+        new JsonRpcError(
+          obj.error.code ?? -32000,
+          obj.error.message ?? 'wayluse RPC error',
+          obj.error.data,
+        ),
+      )
+      return
+    }
+    p.resolve(obj.result)
+  }
+
+  request<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    const child = this.ensureProcess()
+    const id = this.nextId++
+    const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        this.updateRefState()
+        reject(new Error(`wayluse connect request ${method} timed out after ${this.timeoutMs}ms`))
+      }, this.timeoutMs)
+
+      this.pending.set(id, {
+        resolve: (v) => resolve(v as T),
+        reject,
+        timer,
+      })
+      this.updateRefState()
+
+      try {
+        child.stdin.write(payload)
+      } catch (err) {
+        this.pending.delete(id)
+        clearTimeout(timer)
+        this.updateRefState()
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
+    })
+  }
+
+  async command(line: string): Promise<string> {
+    try {
+      const res = await this.request<{ output?: string }>('wayluse/command', { line })
+      if (typeof res?.output === 'string') return res.output
+      throw new Error('invalid wayluse RPC response payload')
+    } catch (err) {
+      if (err instanceof JsonRpcError && err.code === -32000) {
+        return `err ${err.message}\n`
+      }
+      throw err
+    }
+  }
+
+  onNotification(method: string, listener: (params: unknown) => void): () => void {
+    this.ensureProcess()
+    let set = this.listeners.get(method)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(method, set)
+    }
+    set.add(listener)
+    this.updateRefState()
+    return () => {
+      set.delete(listener)
+      if (set.size === 0) this.listeners.delete(method)
+      this.updateRefState()
+    }
+  }
+
+  close(): void {
+    this.closed = true
+    for (const [id, p] of this.pending) {
+      clearTimeout(p.timer)
+      p.reject(new Error('WayluseClient closed'))
+      this.pending.delete(id)
+    }
+    if (this.child) {
+      try {
+        this.child.stdin.end()
+      } catch {}
+      try {
+        this.child.kill()
+      } catch {}
+      this.child = undefined
+    }
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    this.close()
+    return Promise.resolve()
   }
 }
 

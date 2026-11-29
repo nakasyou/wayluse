@@ -71,16 +71,33 @@ static const char digits[][16] = {
 	"###" "..#" "..#" ".#." ".#.", /* 7 */
 };
 
-void pointer_tip_offset(double heading, int *x, int *y)
+/* Squash & stretch along the rest-pose heading axis: scale by (1+s) along
+ * the direction the arrow points and by (1-0.55s) perpendicular to it,
+ * preserving area like the browser overlay's CSS scale(sx, sy). The arrow's
+ * rest heading is -2.236 rad; u is that unit vector in sprite space. */
+static void squash(float x, float y, float s, float *ox, float *oy)
+{
+	const float ux = -0.617193f, uy = -0.786795f; /* cos/sin(-2.236) */
+	float a = x * ux + y * uy;
+	float k = (1.0f - 0.55f * s), m = 1.55f * s * a;
+	*ox = k * x + m * ux;
+	*oy = k * y + m * uy;
+}
+
+void pointer_tip_offset(double heading, double stretch, int *x, int *y)
 {
 	float angle = (float)heading - (-2.236f);
 	float c = cosf(angle) * SPRSCALE, sn = sinf(angle) * SPRSCALE;
-	*x = (int)lroundf(-50.0f * c + 46.0f * sn);
-	*y = (int)lroundf(-50.0f * sn - 46.0f * c);
+	/* tip sits at sprite-space (-50, -46): sx*c - sy*sn reproduces the
+	 * original -50c + 46sn / -50sn - 46c when stretch is zero */
+	float sx, sy;
+	squash(-50.0f, -46.0f, (float)stretch, &sx, &sy);
+	*x = (int)lroundf(sx * c - sy * sn);
+	*y = (int)lroundf(sx * sn + sy * c);
 }
 
 void pointer_draw(uint32_t *b, int bw, int bh, int gx, int gy,
-		  uint32_t col, double heading, int id, int active)
+		  uint32_t col, double heading, double stretch, int id, int active)
 {
 	/* The SVG points toward its upper-left corner in its original pose. */
 	const float start_angle = -2.236f;
@@ -105,12 +122,14 @@ void pointer_draw(uint32_t *b, int bw, int bh, int gx, int gy,
 			float t = (float)j / CURVE_STEPS, u = 1 - t;
 			float x = u*u*u*q[0] + 3*u*u*t*q[2] + 3*u*t*t*q[4] + t*t*t*q[6] - 64;
 			float y = u*u*u*q[1] + 3*u*u*t*q[3] + 3*u*t*t*q[5] + t*t*t*q[7] - 64;
-			p[n][0] = x * c - y * sn;
-			p[n++][1] = x * sn + y * c;
+			float qx, qy;
+			squash(x, y, (float)stretch, &qx, &qy);
+			p[n][0] = qx * c - qy * sn;
+			p[n++][1] = qx * sn + qy * c;
 		}
 	}
-	for (int y = -26; y <= 26; y++)
-		for (int x = -26; x <= 26; x++) {
+	for (int y = -32; y <= 32; y++)
+		for (int x = -32; x <= 32; x++) {
 			float d = poly_dist((float)x, (float)y,
 					    (const float (*)[2])p, n);
 			float fill = clampf(0.5f - d);

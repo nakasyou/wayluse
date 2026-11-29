@@ -115,6 +115,7 @@ struct conn {
 	size_t rpc_header_read, rpc_len, rpc_body_read;
 	bool is_xwayland;
 	int id;
+	pid_t peer_pid;
 	struct dump_state *ds;
 	struct x11_state *xs;
 	struct wayland_events events;
@@ -293,14 +294,14 @@ static int overlay_reparent_transactional(struct conn *c, struct pointer_overlay
 }
 
 static int overlay_draw_transactional(struct conn *c, struct pointer_overlay *o,
-				      int x, int y, double heading)
+				      int x, int y, double heading, double stretch)
 {
 	struct overlay_transaction tx = {.conn = c};
 	struct wayland_events saved_events = c->events;
 	struct pointer_overlay saved_overlay = *o;
 	int buffer = o->next_buffer;
 	if (!c->events.buffer_released[o->slot * 2 + buffer]) buffer ^= 1;
-	int result = pointer_overlay_draw(o, &c->events, x, y, heading, overlay_stage, &tx);
+	int result = pointer_overlay_draw(o, &c->events, x, y, heading, stretch, overlay_stage, &tx);
 	if (result < 0) {
 		c->events = saved_events;
 		*o = saved_overlay;
@@ -808,7 +809,10 @@ static void overlay_update(struct conn *c, struct pointer_overlay *o)
 		 * cannot flush unrelated pending state from the application. */
 		if (pointer_overlay_needs_rebase(o, draw_x, draw_y) &&
 		    !dump_surface_commit_is_safe(c->ds, o->parent)) return;
-		int result = overlay_draw_transactional(c, o, draw_x, draw_y, o->angle);
+		double speed = hypot(o->vx, o->vy);
+		double stretch = speed / 30000.0;
+		if (stretch > 0.2) stretch = 0.2;
+		int result = overlay_draw_transactional(c, o, draw_x, draw_y, o->angle, stretch);
 		if (result > 0) o->dirty = 0;
 		if (result < 0) {
 			fprintf(stderr, "wayluse: cannot draw pointer at %.0f,%.0f\n", o->x, o->y);
@@ -2428,7 +2432,7 @@ static int ctl_process_ex(struct conn *conns, struct conn *self, char *line,
 
 	if (!strcmp(cmd, "list")) {
 		size_t off = 0;
-		for (struct conn *c = conns; c && off < outlen - 240; c = c->next) {
+		for (struct conn *c = conns; c && off + 320 < outlen; c = c->next) {
 			if (c->is_ctl || !c->ds)
 				continue;
 			struct dump_target list[64];
@@ -2437,16 +2441,18 @@ static int ctl_process_ex(struct conn *conns, struct conn *self, char *line,
 				dump_target_info(c->ds, &list[0]);
 				n = 1;
 			}
-			for (int k = 0; k < n && off < outlen - 240; k++) {
+			for (int k = 0; k < n && off + 320 < outlen; k++) {
 				struct dump_target *t = &list[k];
 				off += snprintf(out + off, outlen - off,
-						"conn=%d surface=%u pointer=%u keyboard=%u seatv=%u real_ser=%u popups=%d keymap=%d shotbuf=%u app_id=\"%s\" title=\"%s\"\n",
+						"conn=%d surface=%u pointer=%u keyboard=%u seatv=%u real_ser=%u popups=%d keymap=%d shotbuf=%u pid=%d geom=%d,%d,%d,%d app_id=\"%s\" title=\"%s\"\n",
 						c->id, t->surface, t->pointer,
 						t->keyboard, t->seat_version,
 						t->real_serial, t->npopups,
 						t->nkeymap, t->shotbuf,
+						(int)c->peer_pid, t->geom_x, t->geom_y,
+						t->geom_w, t->geom_h,
 						t->app_id, t->title);
-				for (int i = 0; i < t->npopups && off < outlen - 120; i++)
+				for (int i = 0; i < t->npopups && off + 120 < outlen; i++)
 					off += snprintf(out + off, outlen - off,
 							"  popup surf=%u parent=%u %d,%d %dx%d\n",
 							t->popups[i].surface,
@@ -3779,7 +3785,16 @@ static int daemon_main(int argc, char **argv, const char *default_name)
 
 		/* Control socket: injects forged input events into
 		 * proxied connections. */
-		snprintf(ctl_path, sizeof(ctl_path), "%s.ctl", sock_path);
+		const char *ctl_override = getenv("WAYLUSE_INTERNAL_CTL_SOCK");
+		if (ctl_override && *ctl_override) {
+			if (snprintf(ctl_path, sizeof(ctl_path), "%s",
+				     ctl_override) >= (int)sizeof(ctl_path)) {
+				fprintf(stderr, "wayluse: control socket path too long\n");
+				return 1;
+			}
+		} else {
+			snprintf(ctl_path, sizeof(ctl_path), "%s.ctl", sock_path);
+		}
 		int cfd = listen_unix(ctl_path, false);
 		if (cfd < 0)
 			die("bind ctl");
@@ -4123,6 +4138,12 @@ static int daemon_main(int argc, char **argv, const char *default_name)
 				c->cfd = cfd;
 				c->ufd = ufd;
 				c->id = ++next_id;
+				{
+					struct ucred cred;
+					socklen_t cred_len = sizeof(cred);
+					if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) == 0)
+						c->peer_pid = cred.pid;
+				}
 				if (x_display >= 0) {
 					if (dump_enabled)
 						c->xs = x11_new(c->id);
@@ -4668,6 +4689,11 @@ static bool is_ctl_command(const char *cmd)
 }
 
 #ifdef WAYLUSE_RUST_ENTRY
+int wayluse_c_stopped(void)
+{
+	return stop_flag != 0;
+}
+
 int wayland_use_run(int argc, char **argv)
 #else
 int main(int argc, char **argv)

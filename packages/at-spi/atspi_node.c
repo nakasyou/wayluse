@@ -48,6 +48,7 @@ void atspi_node_free(struct atspi_node *node)
 	free(node->name);
 	free(node->description);
 	free(node->value);
+	free(node->role_name);
 	free(node->states);
 	for (i = 0; i < node->nactions; i++)
 		free(node->actions[i]);
@@ -116,6 +117,25 @@ int atspi_node_set_value(struct atspi_node *node, const char *value)
 	if (node == NULL)
 		return 0;
 	return set_field(&node->value, value);
+}
+
+int atspi_node_set_role_name(struct atspi_node *node, const char *role_name)
+{
+	if (node == NULL)
+		return 0;
+	return set_field(&node->role_name, role_name);
+}
+
+void atspi_node_set_bounds(struct atspi_node *node, int32_t x, int32_t y, int32_t width,
+			   int32_t height)
+{
+	if (node == NULL)
+		return;
+	node->bounds.x = x;
+	node->bounds.y = y;
+	node->bounds.width = width;
+	node->bounds.height = height;
+	node->has_bounds = 1;
 }
 
 int atspi_node_add_state(struct atspi_node *node, atspi_state_t state)

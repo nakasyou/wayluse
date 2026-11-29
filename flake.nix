@@ -24,9 +24,14 @@
               fileset = fileset.unions [
                 ./packages/wayluse/Cargo.toml
                 ./packages/wayluse/Cargo.lock
-                ./packages/wayluse/build.rs
                 ./packages/wayluse/src
+                ./packages/wayluse-daemon/Cargo.toml
+                ./packages/wayluse-daemon/build.rs
+                ./packages/wayluse-daemon/src
+                ./packages/browser-extension-client/Cargo.toml
+                ./packages/browser-extension-client/src
                 (fileset.fileFilter (file: file.hasExt "c" || file.hasExt "h") ./packages/wayland-use)
+                (fileset.fileFilter (file: file.hasExt "c" || file.hasExt "h") ./packages/at-spi)
               ];
             };
             sourceRoot = "source/packages/wayluse";

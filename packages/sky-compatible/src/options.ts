@@ -46,6 +46,8 @@ export type SkyCompatibleOptions = {
   tmpDir?: string
   /** Optional injectable WayluseTransport for testing. */
   transport?: WayluseTransport
+  /** Explicit path to the `wayluse` CLI binary used for `wayluse connect`. */
+  wayluseBin?: string
 }
 
 /**
@@ -88,7 +90,7 @@ export function optionsFromConfigFile(env: NodeJS.ProcessEnv = process.env): Sky
       ;(options as Record<string, unknown>)[key] = value
     }
   }
-  const stringKeys = ['socketPath', 'socketName', 'tmpDir'] as const
+  const stringKeys = ['socketPath', 'socketName', 'tmpDir', 'wayluseBin'] as const
   for (const key of stringKeys) {
     const value = config[key]
     if (value !== undefined) {

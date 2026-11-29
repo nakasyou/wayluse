@@ -1,0 +1,12 @@
+[package]
+name = "wayluse-daemon"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+browser-extension-client = { path = "../browser-extension-client" }
+serde_json = "1.0.154"
+
+[[bin]]
+name = "wayluse-daemon"
+path = "src/main.rs"

@@ -1,0 +1,11 @@
+[package]
+name = "browser-extension-client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde_json = "1.0.154"
+
+[[bin]]
+name = "wayluse-browser-host"
+path = "src/bin/wayluse-browser-host.rs"

@@ -2,12 +2,20 @@
 #define ATSPI_NODE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "atspi_role.h"
 #include "atspi_state.h"
 
-/* One node of an AT-SPI tree snapshot. A future D-Bus backend fills
- * this from org.a11y.atspi.Accessible / Cache.GetItems replies. */
+struct atspi_rect {
+	int32_t x;
+	int32_t y;
+	int32_t width;
+	int32_t height;
+};
+
+/* One node of an AT-SPI tree snapshot. Filled from D-Bus Accessible /
+ * Component / Action / Text / Value replies. */
 
 struct atspi_node {
 	char *id;
@@ -23,6 +31,9 @@ struct atspi_node {
 	size_t nactions, cap_actions;
 	struct atspi_node **children;
 	size_t nchildren, cap_children;
+	char *role_name; /* raw role string if available, may be NULL */
+	struct atspi_rect bounds;
+	int has_bounds;
 };
 
 struct atspi_node *atspi_node_new(const char *id, atspi_role_t role);
@@ -33,6 +44,9 @@ int atspi_node_set_origin(struct atspi_node *node, const char *bus_name, const c
 int atspi_node_set_name(struct atspi_node *node, const char *name);
 int atspi_node_set_description(struct atspi_node *node, const char *description);
 int atspi_node_set_value(struct atspi_node *node, const char *value);
+int atspi_node_set_role_name(struct atspi_node *node, const char *role_name);
+void atspi_node_set_bounds(struct atspi_node *node, int32_t x, int32_t y, int32_t width,
+			   int32_t height);
 int atspi_node_add_state(struct atspi_node *node, atspi_state_t state);
 int atspi_node_add_action(struct atspi_node *node, const char *action);
 

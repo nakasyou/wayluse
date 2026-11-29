@@ -222,7 +222,7 @@ int pointer_overlay_resurface(struct pointer_overlay *o, struct wayland_events *
 
 static void clear_sprite(uint32_t *pixels, int x, int y)
 {
-	int left = x - 27, right = x + 28, top = y - 27, bottom = y + 28;
+	int left = x - 33, right = x + 34, top = y - 33, bottom = y + 34;
 	if (left < 0) left = 0;
 	if (top < 0) top = 0;
 	if (right > WIDTH) right = WIDTH;
@@ -240,7 +240,8 @@ int pointer_overlay_needs_rebase(const struct pointer_overlay *o, int x, int y)
 }
 
 int pointer_overlay_draw(struct pointer_overlay *o, struct wayland_events *e,
-			 int x, int y, double heading, overlay_send_fn send, void *ctx)
+			 int x, int y, double heading, double stretch,
+			 overlay_send_fn send, void *ctx)
 {
 	if (!o->ready || x < 0 || y < 0) return -1;
 	int i = o->next_buffer;
@@ -257,19 +258,19 @@ int pointer_overlay_draw(struct pointer_overlay *o, struct wayland_events *e,
 	x -= o->origin_x;
 	y -= o->origin_y;
 	int tip_x, tip_y;
-	pointer_tip_offset(heading, &tip_x, &tip_y);
+	pointer_tip_offset(heading, stretch, &tip_x, &tip_y);
 	x += MARGIN - tip_x;
 	y += MARGIN - tip_y;
 	if (o->had_old[i]) clear_sprite(o->pixels[i], o->old_x[i], o->old_y[i]);
 	pointer_draw(o->pixels[i], WIDTH, HEIGHT, x, y, o->color, heading,
-		     o->pointer_id, o->active_count > 0 ? o->active_count : 1);
+		     stretch, o->pointer_id, o->active_count > 0 ? o->active_count : 1);
 	uint32_t attach[] = {o->buffer[i], 0, 0};
-	int left = x - 28, top = y - 28, right = x + 28, bottom = y + 28;
+	int left = x - 34, top = y - 34, right = x + 34, bottom = y + 34;
 	if (o->had_last) {
-		if (o->last_x - 28 < left) left = o->last_x - 28;
-		if (o->last_y - 28 < top) top = o->last_y - 28;
-		if (o->last_x + 28 > right) right = o->last_x + 28;
-		if (o->last_y + 28 > bottom) bottom = o->last_y + 28;
+		if (o->last_x - 34 < left) left = o->last_x - 34;
+		if (o->last_y - 34 < top) top = o->last_y - 34;
+		if (o->last_x + 34 > right) right = o->last_x + 34;
+		if (o->last_y + 34 > bottom) bottom = o->last_y + 34;
 	}
 	uint32_t damage[] = {(uint32_t)left, (uint32_t)top, (uint32_t)(right-left), (uint32_t)(bottom-top)};
 	if (request(send, ctx, o->surface, 1, attach, 3, -1) ||

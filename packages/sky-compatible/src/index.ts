@@ -10,6 +10,7 @@ export type { Direction, MouseButton, Point, SkyClient, Options } from './types/
 export type * as FullDesktop from './types/full-desktop/index.ts'
 export type * as Wayluse from './types/wayluse/index.ts'
 export type { FullDesktopComputerUseClient, WayluseComputerUseClient } from './types/index.ts'
+export * from './ax/index.ts'
 
 let defaultClient: WayluseComputerUseClient | undefined
 

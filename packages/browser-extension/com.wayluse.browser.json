@@ -1,0 +1,10 @@
+{
+  "name": "com.wayluse.browser",
+  "description": "wayluse browser bridge native messaging host",
+  "path": "/absolute/path/to/wayluse-browser-host",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://lcelgjjgmmannibgidpppnpcbdkckfdp/",
+    "chrome-extension://midanlliahkecehgomehmbfehajnmfgn/"
+  ]
+}

@@ -20,3 +20,15 @@ dist-ssr
 .env
 .env.*
 !.env.example
+# WXT
+.wxt/
+.output/
+
+# C build artifacts
+*.o
+*.a
+
+tmp
+
+# Rust build artifacts
+**/target/

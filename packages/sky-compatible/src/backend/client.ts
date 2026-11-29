@@ -16,7 +16,12 @@ import type { FilePickerEntry } from '../types/wayluse/FilePicker.ts'
 import type { Window as WayluseWindow } from '../types/wayluse/Window.ts'
 import type { SkyCompatibleOptions } from '../options.ts'
 import { ActionSettler } from './action-settler.ts'
-import { filterAxTree, windowAxTree } from './accessibility.ts'
+import {
+  filterAxTree,
+  unifiedNodeToAccessibilityNode,
+  windowAxTree,
+  type DaemonUnifiedNode,
+} from './accessibility.ts'
 import { startRecording, stopRecording, type ActiveRecording } from './audio.ts'
 import { ClipboardStore, wlCopy, wlPaste } from './clipboard.ts'
 import { launchApp, listApps } from './desktop-apps.ts'
@@ -278,6 +283,35 @@ export function buildClient(deps: ClientDeps): FullDesktopComputerUseClient {
       }
       screenshots.push(await pngToJpeg(runner, png))
     }
+    if (typeof transport.request === 'function') {
+      try {
+        const res = await transport.request<{
+          envelope?: {
+            surface?: { backend?: string }
+            tree?: DaemonUnifiedNode
+          }
+        }>('ax/snapshot', {
+          surface: `win:${window.id}`,
+          compact: false,
+          ...(input.query !== undefined ? { query: input.query } : {}),
+          ...(input.deep ? { deep: true } : {}),
+        })
+        if (res?.envelope?.surface?.backend === 'at_spi' && res.envelope.tree) {
+          let axTree = unifiedNodeToAccessibilityNode(res.envelope.tree)
+          if (input.query !== undefined) {
+            axTree = filterAxTree(axTree, input.query)
+          }
+          return {
+            window,
+            ax_tree: axTree,
+            ax_tree_source: 'at_spi',
+            screenshots,
+          }
+        }
+      } catch {
+        // Fall through to condensed window-only tree when daemon AT-SPI is unavailable.
+      }
+    }
     let axTree = windowAxTree(window, entry.sel)
     if (input.query !== undefined) {
       axTree = filterAxTree(axTree, input.query)
@@ -305,19 +339,33 @@ export function buildClient(deps: ClientDeps): FullDesktopComputerUseClient {
       throw new Error('input is required')
     }
     requireWindow(input.window)
-    if (input.element_id !== undefined && (input.x === undefined || input.y === undefined)) {
-      throw new Error('element actions require AT-SPI; specify x and y coordinates')
-    }
     if ((input.x === undefined) !== (input.y === undefined)) {
       throw new Error('x and y must be provided together')
-    }
-    if (input.x === undefined || input.y === undefined) {
-      throw new Error('window click requires x and y coordinates')
     }
     const button = normalizeButton(input.mouse_button)
     const count = input.click_count ?? 1
     requireInt('click_count', count)
     if (count < 1) throw new Error('click_count must be at least 1')
+    if (input.element_id !== undefined && (input.x === undefined || input.y === undefined)) {
+      if (typeof transport.request === 'function') {
+        if (typeof input.element_id !== 'string' || input.element_id === '') {
+          throw new Error('element_id must be a non-empty string')
+        }
+        await settler.wait()
+        await transport.request('ax/click', {
+          surface: `win:${input.window.id}`,
+          target: input.element_id,
+          button,
+          count,
+        })
+        settler.defer()
+        return
+      }
+      throw new Error('element actions require AT-SPI; specify x and y coordinates')
+    }
+    if (input.x === undefined || input.y === undefined) {
+      throw new Error('window click requires x and y coordinates')
+    }
     if (input.duration !== undefined) {
       requireFinite('duration', input.duration)
       if (input.duration < 0) {
@@ -487,9 +535,6 @@ export function buildClient(deps: ClientDeps): FullDesktopComputerUseClient {
       throw new Error('input with direction is required')
     }
     requireWindow(input.window)
-    if (input.element_id !== undefined && (input.x === undefined || input.y === undefined)) {
-      throw new Error('element actions require AT-SPI; specify x and y coordinates')
-    }
     if ((input.x === undefined) !== (input.y === undefined)) {
       throw new Error('x and y must be provided together')
     }
@@ -499,25 +544,47 @@ export function buildClient(deps: ClientDeps): FullDesktopComputerUseClient {
     const magnitude = Math.abs(pixels)
     let dx = 0
     let dy = 0
+    let normalizedDirection: 'up' | 'down' | 'left' | 'right'
     switch (input.direction) {
       case 'up':
       case 'u':
         dy = -magnitude
+        normalizedDirection = 'up'
         break
       case 'down':
       case 'd':
         dy = magnitude
+        normalizedDirection = 'down'
         break
       case 'left':
       case 'l':
         dx = -magnitude
+        normalizedDirection = 'left'
         break
       case 'right':
       case 'r':
         dx = magnitude
+        normalizedDirection = 'right'
         break
       default:
         throw new Error(`invalid direction ${JSON.stringify(input.direction)}`)
+    }
+    if (input.element_id !== undefined && (input.x === undefined || input.y === undefined)) {
+      if (typeof transport.request === 'function') {
+        if (typeof input.element_id !== 'string' || input.element_id === '') {
+          throw new Error('element_id must be a non-empty string')
+        }
+        await settler.wait()
+        await transport.request('ax/scroll', {
+          surface: `win:${input.window.id}`,
+          target: input.element_id,
+          direction: normalizedDirection,
+          px: magnitude,
+        })
+        settler.defer()
+        return
+      }
+      throw new Error('element actions require AT-SPI; specify x and y coordinates')
     }
     const codes = keyChord(input.key)
     const suffix = pointerSuffix(pointerOverride(input))
@@ -652,13 +719,26 @@ export function buildClient(deps: ClientDeps): FullDesktopComputerUseClient {
     if (!input || typeof input !== 'object') {
       throw new Error('input with text is required')
     }
-    if (input.element_id !== undefined) {
-      throw new Error('element actions require AT-SPI; omit element_id to type')
-    }
     if (typeof input.text !== 'string') {
       throw new Error('text must be a string')
     }
     if (input.text === '') return
+    if (input.element_id !== undefined) {
+      if (typeof transport.request === 'function') {
+        if (typeof input.element_id !== 'string' || input.element_id === '') {
+          throw new Error('element_id must be a non-empty string')
+        }
+        await settler.wait()
+        await transport.request('ax/type', {
+          ...(input.window ? { surface: `win:${input.window.id}` } : {}),
+          target: input.element_id,
+          text: input.text,
+        })
+        settler.defer()
+        return
+      }
+      throw new Error('element actions require AT-SPI; omit element_id to type')
+    }
     await settler.wait()
     const target = await resolveTarget(winDeps, {
       ...(input.window ? { window: input.window } : {}),
@@ -775,6 +855,16 @@ export function buildClient(deps: ClientDeps): FullDesktopComputerUseClient {
     }
     if (typeof input.action !== 'string' || input.action === '') {
       throw new Error('action must be a non-empty string')
+    }
+    if (typeof transport.request === 'function') {
+      await settler.wait()
+      await transport.request('ax/action', {
+        surface: `win:${input.window.id}`,
+        target: input.element_id,
+        action: input.action,
+      })
+      settler.defer()
+      return
     }
     throw new Error(ELEMENT_ACTION_ERROR)
   }
@@ -958,6 +1048,7 @@ function buildDeps(options: SkyCompatibleOptions): ClientDeps {
     new WayluseClient({
       ...(options.socketPath !== undefined ? { socketPath: options.socketPath } : {}),
       ...(options.socketName !== undefined ? { socketName: options.socketName } : {}),
+      ...(options.wayluseBin !== undefined ? { wayluseBin: options.wayluseBin } : {}),
     })
   return {
     transport,

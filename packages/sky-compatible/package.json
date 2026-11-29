@@ -7,6 +7,9 @@
     "url": "git+https://github.com/nakasyou/wayluse.git",
     "directory": "packages/sky-compatible"
   },
+  "bin": {
+    "wayluse-ax": "./dist/cli.mjs"
+  },
   "files": [
     "dist"
   ],

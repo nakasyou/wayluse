@@ -1,8 +1,8 @@
-import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer, type Server } from 'node:net'
+import { spawn } from 'node:child_process'
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vite-plus/test'
 import { WayluseClient, resolveSocketPath, run, runLines, runOk } from '../src/backend/protocol.ts'
 import type { WayluseTransport } from '../src/backend/protocol.ts'
@@ -67,102 +67,116 @@ describe('run helpers', () => {
   })
 })
 
-describe('WayluseClient over a real unix socket', () => {
-  const sockets: Array<string> = []
-  const servers: Array<Server> = []
+describe('WayluseClient over wayluse connect stdio', () => {
+  const tempDirs: Array<string> = []
+  const clients: Array<WayluseClient> = []
 
   afterEach(() => {
-    for (const server of servers.splice(0)) server.close()
-    for (const path of sockets.splice(0)) {
-      rmSync(path, { force: true })
-      rmSync(join(path, '..'), { recursive: true, force: true })
+    for (const c of clients.splice(0)) c.close()
+    for (const d of tempDirs.splice(0)) {
+      rmSync(d, { recursive: true, force: true })
     }
   })
 
-  async function echoServer(respond: (request: unknown) => object): Promise<string> {
-    const dir = mkdtempSync(join(tmpdir(), 'wayluse-test-'))
-    const path = join(dir, 'test.ctl')
-    sockets.push(path)
-    const server = createServer((socket) => {
-      let buf = Buffer.alloc(0)
-      socket.on('data', (chunk: Buffer) => {
-        buf = Buffer.concat([buf, chunk])
-        if (buf.length < 4 || buf.length < 4 + buf.readUInt32LE()) return
-        const request: unknown = JSON.parse(buf.toString('utf8', 4))
-        const body = Buffer.from(JSON.stringify(respond(request)))
-        const header = Buffer.alloc(4)
-        header.writeUInt32LE(body.length)
-        socket.write(header.subarray(0, 2))
-        setImmediate(() => socket.end(Buffer.concat([header.subarray(2), body])))
-      })
-    })
-    servers.push(server)
-    server.listen(path)
-    await once(server, 'listening')
-    return path
+  function fakeWayluseBin(scriptBody: string): string {
+    const dir = mkdtempSync(join(tmpdir(), 'wayluse-connect-test-'))
+    tempDirs.push(dir)
+    const bin = join(dir, 'wayluse-fake')
+    writeFileSync(bin, `#!/usr/bin/env node\n${scriptBody}`, 'utf8')
+    chmodSync(bin, 0o755)
+    return bin
   }
 
-  it('writes framed JSON-RPC and reads a fragmented response', async () => {
-    const requests: Array<unknown> = []
-    const path = await echoServer((request) => {
-      requests.push(request)
-      if (requests.length === 1) {
-        return { jsonrpc: '2.0', id: 1, result: { output: 'conn=1\nend\n' } }
-      }
-      if (requests.length === 2) {
-        return { jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'no such window' } }
-      }
-      return { jsonrpc: '2.0', id: 1, result: { output: 'ok\n' } }
-    })
-    const client = new WayluseClient({ socketPath: path })
+  it('spawns wayluse connect, exchanges NDJSON RPC, and delivers notifications', async () => {
+    const bin = fakeWayluseBin(`
+      const argvFile = ${JSON.stringify(join(tmpdir(), `wayluse-argv-${process.pid}.json`))};
+      let buf = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (chunk) => {
+        buf += chunk;
+        for (;;) {
+          const nl = buf.indexOf('\\n');
+          if (nl < 0) break;
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const req = JSON.parse(line);
+          if (req.params.line === 'list') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { output: 'conn=1\\nend\\n' } }) + '\\n');
+          } else if (req.params.line === 'focus 3') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: 'no such window' } }) + '\\n');
+          } else {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'browser/event', params: { argv: process.argv.slice(2) } }) + '\\n');
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { output: 'ok\\n' } }) + '\\n');
+          }
+        }
+      });
+    `)
+
+    const client = new WayluseClient({ wayluseBin: bin, socketPath: '/tmp/custom.ctl' })
+    clients.push(client)
+
+    const events: Array<unknown> = []
+    client.onNotification('browser/event', (p) => events.push(p))
+
     await expect(client.command('list')).resolves.toBe('conn=1\nend\n')
     await expect(run(client, 'focus 3')).rejects.toThrow('no such window')
     await expect(client.command('click 3:10 12 34 right')).resolves.toBe('ok\n')
-    expect(requests).toEqual([
-      {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'request',
-        params: {
-          clientApiVersion: 'WayluseComputerUseIPC-1',
-          requestType: 'WayluseIPCListWindowsRequest',
-          request: {},
-        },
-      },
-      {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'request',
-        params: {
-          clientApiVersion: 'WayluseComputerUseIPC-1',
-          requestType: 'WayluseIPCCommandRequest',
-          request: { command: 'focus', arguments: ['3'] },
-        },
-      },
-      {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'request',
-        params: {
-          clientApiVersion: 'WayluseComputerUseIPC-1',
-          requestType: 'ComputerUseIPCAppPerformActionRequest',
-          request: {
-            app: '3:10',
-            action: {
-              click: { at: { coordinate: { _0: [12, 34] } }, clickCount: 1, mouseButton: 1 },
-            },
-          },
-        },
-      },
-    ])
+    expect(events).toEqual([{ argv: ['connect', '--socket', '/tmp/custom.ctl'] }])
   })
 
-  it('fails clearly when the socket does not exist', async () => {
+  it('propagates stderr when wayluse connect exits because daemon socket is missing', async () => {
+    const bin = fakeWayluseBin(`
+      process.stderr.write('wayluse connect: failed to connect to /nonexistent/wayluse.ctl: No such file\\n');
+      process.exit(1);
+    `)
     const client = new WayluseClient({
+      wayluseBin: bin,
       socketPath: '/nonexistent/wayluse.ctl',
     })
-    await expect(client.command('list')).rejects.toThrow(
-      'wayluse ctl socket /nonexistent/wayluse.ctl',
+    clients.push(client)
+    await expect(client.command('list')).rejects.toThrow('/nonexistent/wayluse.ctl')
+  })
+
+  it('connects end-to-end to real Rust wayluse daemon via wayluse connect', async () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const realBin = resolve(here, '../../wayluse/target/debug/wayluse')
+    if (!existsSync(realBin)) return
+
+    const dir = `/tmp/wl-e2e-${process.pid}-${Date.now() % 100000}`
+    tempDirs.push(dir)
+    const sockPath = `${dir}/wayluse.ctl`
+    const daemon = spawn(
+      realBin,
+      [
+        'daemon',
+        '--no-wayland',
+        '--socket',
+        sockPath,
+        '--browser-socket',
+        `${dir}/no-browser.sock`,
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
     )
+    try {
+      for (let i = 0; i < 60; i += 1) {
+        if (existsSync(sockPath)) break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      const client = new WayluseClient({ wayluseBin: realBin, socketPath: sockPath })
+      clients.push(client)
+
+      const hello = await client.request<{ version: string; waylandAvailable: boolean }>(
+        'wayluse/hello',
+      )
+      expect(hello.version).toBe('wayluse-daemon-1')
+      expect(hello.waylandAvailable).toBe(false)
+
+      const surfaces = await client.request<{ ok: boolean; surfaces: unknown[] }>('ax/surfaces')
+      expect(surfaces.ok).toBe(true)
+      expect(surfaces.surfaces).toEqual([])
+    } finally {
+      daemon.kill()
+    }
   })
 })
