@@ -1,10 +1,18 @@
-name: Publish wayluse
+name: Releases
 
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: Release target
+        required: true
+        type: choice
+        default: wayluse
+        options:
+          - wayluse
+          - extension
       bump:
-        description: Version bump from the latest npm release
+        description: Version bump for the selected target
         required: true
         type: choice
         options:
@@ -20,6 +28,7 @@ concurrency:
 
 jobs:
   version:
+    if: inputs.target == 'wayluse'
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.bump.outputs.version }}
@@ -46,8 +55,8 @@ jobs:
           package_name="$(node -p 'require("./packages/wayluse/package.json").name')"
           latest="$(cd "$RUNNER_TEMP" && npm view "$package_name" version)"
           version="$(node .github/scripts/bump-wayluse.mjs "$latest" "$BUMP")"
-          if git show-ref --verify --quiet "refs/tags/v$version"; then
-            echo "Tag v$version already exists." >&2
+          if git show-ref --verify --quiet "refs/tags/wayluse@$version"; then
+            echo "Tag wayluse@$version already exists." >&2
             exit 1
           fi
           cargo generate-lockfile --manifest-path packages/wayluse/Cargo.toml
@@ -127,6 +136,7 @@ jobs:
       id-token: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      TAG: wayluse@${{ needs.version.outputs.version }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - uses: actions/checkout@v4
@@ -160,8 +170,8 @@ jobs:
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit --allow-empty -m "Release v$VERSION"
-          git tag -a "v$VERSION" -m "Release v$VERSION"
+          git commit --allow-empty -m "Release $TAG"
+          git tag -a "$TAG" -m "Release $TAG"
       - name: Publish native packages, then the CLI and Sky client
         run: |
           artifacts="$GITHUB_WORKSPACE/artifacts"
@@ -174,8 +184,104 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git push --atomic origin "HEAD:refs/heads/$DEFAULT_BRANCH" "refs/tags/v$VERSION"
-          gh release create "v$VERSION" --verify-tag --generate-notes \
+          git push --atomic origin "HEAD:refs/heads/$DEFAULT_BRANCH" "refs/tags/$TAG"
+          gh release create "$TAG" --verify-tag --generate-notes --title "$TAG" --latest \
             "artifacts/wayluse-x64/wayluse-$VERSION.tgz" \
             "artifacts/wayluse-x64/nakasyou-wayluse-linux-x64-$VERSION.tgz" \
             "artifacts/wayluse-arm64/nakasyou-wayluse-linux-arm64-$VERSION.tgz"
+
+  pack-extension:
+    if: inputs.target == 'extension'
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      previous-tag: ${{ steps.version.outputs.previous-tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.23.0
+      - name: Calculate the extension version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "Run this workflow from the default branch." >&2
+            exit 1
+          fi
+          previous_tag="$(git tag --list 'extension@*' --sort=-version:refname |
+            awk '/^extension@(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ && !found++')"
+          current="${previous_tag#extension@}"
+          if [[ -z "$current" ]]; then
+            current="$(node -p 'require("./packages/browser-extension/package.json").version')"
+          fi
+          scratch="$(mktemp -d)"
+          printf '{"version":"%s"}\n' "$current" > "$scratch/package.json"
+          version="$(cd "$scratch" && npm version "$BUMP" --no-git-tag-version --ignore-scripts)"
+          echo "tag=extension@${version#v}" >> "$GITHUB_OUTPUT"
+          echo "previous-tag=$previous_tag" >> "$GITHUB_OUTPUT"
+      - run: pnpm --filter @repo/browser-extension install --frozen-lockfile
+      - run: pnpm --filter @repo/browser-extension build --browser chrome --mv3
+      - name: Sign and pack the Chrome extension
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          EXTENSION_PRIVATE_KEY: ${{ secrets.EXTENSION_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$EXTENSION_PRIVATE_KEY" ]]; then
+            echo "Set the EXTENSION_PRIVATE_KEY Actions secret to the extension's PEM signing key." >&2
+            exit 1
+          fi
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          cp -R packages/browser-extension/.output/chrome-mv3 "$scratch/extension"
+          node --input-type=module - "$scratch/extension/manifest.json" "${TAG#extension@}" <<'JS'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          const [path, version] = process.argv.slice(2)
+          const manifest = JSON.parse(readFileSync(path, 'utf8'))
+          manifest.version = version
+          writeFileSync(path, JSON.stringify(manifest, null, 2) + '\n')
+          JS
+          umask 077
+          printf '%s\n' "$EXTENSION_PRIVATE_KEY" | openssl pkey -out "$scratch/extension.pem"
+          unset EXTENSION_PRIVATE_KEY
+          google-chrome --headless --user-data-dir="$scratch/profile" \
+            --pack-extension="$scratch/extension" --pack-extension-key="$scratch/extension.pem"
+          test -s "$scratch/extension.crx"
+          mkdir -p artifacts
+          mv "$scratch/extension.crx" "artifacts/wayluse-extension-${TAG#extension@}.crx"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.tag }}
+          path: artifacts/*.crx
+          if-no-files-found: error
+
+  publish-extension:
+    needs: pack-extension
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.pack-extension.outputs.tag }}
+      PREVIOUS_TAG: ${{ needs.pack-extension.outputs.previous-tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.pack-extension.outputs.tag }}
+          path: artifacts
+      - name: Publish the packaged extension
+        run: |
+          notes=(--generate-notes)
+          if [[ -n "$PREVIOUS_TAG" ]]; then
+            notes+=(--notes-start-tag "$PREVIOUS_TAG")
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --latest=false "${notes[@]}" "artifacts/wayluse-extension-${TAG#extension@}.crx"
