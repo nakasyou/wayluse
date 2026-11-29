@@ -45,6 +45,8 @@ Click coordinates are logical pixels relative to the target window. When clickin
 
 When AT-SPI2 or the `wayluse-browser` Chrome extension (`wayluse browser-host`) is connected, `wayluse daemon` exposes live desktop accessibility trees (`win:<id>`, `ax_tree_source: "at_spi"`) and browser tabs (`tab:<id>`) through a shared snapshot store and `@<snap>:<id>` element references. Native web containers in desktop trees (`document_web`, `document_frame`) are pruned to `[subsurface=tab:<id>]` markers by default, or expanded inline via `snap --deep`:
 
+Install the Chrome extension from GitHub Releases: download the `wayluse-extension-<version>.crx` asset from the latest `extension@*` release at https://github.com/nakasyou/wayluse/releases and drop it onto `chrome://extensions`. Do not build or load the extension from a source checkout; the Releases build is the supported distribution.
+
 ```sh
 wayluse surfaces
 wayluse open https://example.com -i --capture-network
