@@ -5,7 +5,7 @@ use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-fn daemon_rpc(sock: &Path, method: &str, params: Value) -> Result<Value, String> {
+pub(crate) fn daemon_rpc(sock: &Path, method: &str, params: Value) -> Result<Value, String> {
     let mut stream = UnixStream::connect(sock)
         .map_err(|e| format!("failed to connect to wayluse daemon {}: {e}", sock.display()))?;
     let req = json!({
@@ -20,9 +20,14 @@ fn daemon_rpc(sock: &Path, method: &str, params: Value) -> Result<Value, String>
         .and_then(|()| stream.flush())
         .map_err(|e| format!("failed writing to daemon: {e}"))?;
     let mut reader = BufReader::new(stream);
-    let reply = read_frame(&mut reader)
-        .map_err(|e| format!("failed reading daemon reply: {e}"))?
-        .ok_or_else(|| "daemon closed connection without reply".to_string())?;
+    let reply = loop {
+        let reply = read_frame(&mut reader)
+            .map_err(|e| format!("failed reading daemon reply: {e}"))?
+            .ok_or_else(|| "daemon closed connection without reply".to_string())?;
+        if reply.get("id").is_some() {
+            break reply;
+        }
+    };
     if let Some(err) = reply.get("error") {
         return Err(serde_json::to_string_pretty(err).unwrap_or_else(|_| err.to_string()));
     }

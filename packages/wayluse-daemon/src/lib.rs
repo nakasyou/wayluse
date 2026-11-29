@@ -2,9 +2,12 @@ pub mod atspi_ffi;
 pub mod cli_client;
 pub mod connect;
 pub mod daemon;
+mod mcp_http;
+mod mcp_stdio;
 pub mod rpc;
 pub mod wayland_ffi;
 
 pub use cli_client::run_ax_cli;
 pub use connect::run_connect_cli;
 pub use daemon::{DaemonConfig, default_daemon_socket_path, run_daemon, run_daemon_cli};
+pub use mcp_stdio::run_mcp_cli;

@@ -1,6 +1,6 @@
 use crate::atspi_ffi::{AtspiBridge, parse_atspi_native_id};
 use crate::wayland_ffi::{
-    forward_wayland_rpc, send_wayland_ctl_line, spawn_wayland_thread, wayland_stopped,
+    forward_wayland_rpc, send_wayland_ctl_line, spawn_wayland_thread_with_exit, wayland_stopped,
 };
 use browser_extension_client::ax::{
     AxError, AxErrorCode, JsDialogInfo, ResolvedTarget, SnapshotEnvelope, SnapshotOptions,
@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
+use std::num::NonZeroU16;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -175,6 +177,13 @@ impl DaemonState {
             subscribers: Arc::new(Mutex::new(HashMap::new())),
             config,
         })
+    }
+
+    pub(crate) fn handle_mcp(&self, message: &[u8]) -> Option<Value> {
+        wayluse_mcp::handle(message, env!("CARGO_PKG_VERSION"), || json!({
+            "version": DAEMON_VERSION,
+            "waylandAvailable": self.internal_wayland_sock.is_some(),
+        }))
     }
 
     fn ensure_browser(self: &Arc<Self>) -> Result<BrowserExtensionClient, AxError> {
@@ -2301,6 +2310,12 @@ impl DaemonState {
         }
 
         let result: Result<Value, (i32, String, Option<Value>)> = match method {
+            "mcp/message" => match params.get("message").and_then(Value::as_str) {
+                Some(message) if message.len() <= wayluse_mcp::MAX_MESSAGE_BYTES => {
+                    Ok(self.handle_mcp(message.as_bytes()).unwrap_or(Value::Null))
+                }
+                _ => Err((-32602, "Expected an MCP message of at most 64 KiB".into(), None)),
+            },
             "wayluse/hello" => {
                 let browser_connected = self.ensure_browser().is_ok();
                 let (atspi_available, atspi_backend) = self.atspi.backend_status();
@@ -2479,6 +2494,31 @@ pub fn run_daemon_with_ready(
     config: DaemonConfig,
     ready_tx: Option<mpsc::Sender<PathBuf>>,
 ) -> Result<(), String> {
+    run_daemon_with_options(config, ready_tx, None)
+}
+
+fn run_daemon_with_options(
+    config: DaemonConfig,
+    ready_tx: Option<mpsc::Sender<PathBuf>>,
+    mcp_port: Option<NonZeroU16>,
+) -> Result<(), String> {
+    let mcp_listener = mcp_port
+        .map(|port| {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port.get()))
+                .and_then(|listener| {
+                    listener.set_nonblocking(true)?;
+                    Ok(listener)
+                })
+                .map_err(|err| format!("failed to listen on 127.0.0.1:{port} for MCP: {err}"))
+        })
+        .transpose()?;
+    let (wayland_exit_tx, wayland_exit_rx) = if mcp_listener.is_some() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
     if let Some(parent) = config.socket_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating socket dir {}: {e}", parent.display()))?;
@@ -2503,10 +2543,11 @@ pub fn run_daemon_with_ready(
             wl_sock = PathBuf::from(format!("{}.wl.ctl", config.socket_path.display()));
         }
         let _ = fs::remove_file(&wl_sock);
-        match spawn_wayland_thread(
+        match spawn_wayland_thread_with_exit(
             config.name.clone(),
             wl_sock.clone(),
             config.wayland_args.clone(),
+            wayland_exit_tx,
         ) {
             Ok(handle) => {
                 wayland_handle = Some(handle);
@@ -2541,31 +2582,42 @@ pub fn run_daemon_with_ready(
 
     let state = DaemonState::new(config, internal_ctl_sock.clone());
 
-    loop {
-        if wayland_stopped() || wayland_handle.as_ref().is_some_and(|h| h.is_finished()) {
-            if let Some(ref wl_sock) = internal_ctl_sock {
-                // Wake poll() in the wayland-use thread if the signal hit a Rust thread.
-                let _ = UnixStream::connect(wl_sock);
+    if let Some(mcp_listener) = mcp_listener {
+        let exit = wayland_exit_rx.filter(|_| wayland_handle.is_some());
+        crate::mcp_http::run(listener, mcp_listener, exit, state)
+            .map_err(|err| format!("MCP event loop: {err}"))?;
+    } else {
+        loop {
+            if wayland_stopped() || wayland_handle.as_ref().is_some_and(|h| h.is_finished()) {
+                break;
             }
-            break;
+            match listener.accept() {
+                Ok((stream, _)) => accept_unix(stream, &state),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
         }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let state_conn = Arc::clone(&state);
-                thread::spawn(move || handle_client(stream, state_conn));
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => break,
-        }
+    }
+
+    if (wayland_stopped() || wayland_handle.as_ref().is_some_and(|h| h.is_finished()))
+        && let Some(ref wl_sock) = internal_ctl_sock
+    {
+        // Wake poll() in the wayland-use thread if the signal hit a Rust thread.
+        let _ = UnixStream::connect(wl_sock);
     }
 
     if let Some(handle) = wayland_handle {
         let _ = handle.join();
     }
     Ok(())
+}
+
+pub(crate) fn accept_unix(stream: UnixStream, state: &Arc<DaemonState>) {
+    let _ = stream.set_nonblocking(false);
+    let state = Arc::clone(state);
+    thread::spawn(move || handle_client(stream, state));
 }
 
 fn read_raw_frame<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
@@ -2667,6 +2719,7 @@ fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
 pub fn run_daemon_cli(args: &[String]) -> i32 {
     let mut cfg = DaemonConfig::default();
     let mut explicit_socket: Option<PathBuf> = None;
+    let mut mcp_port = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -2703,6 +2756,15 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
                 cfg.atspi_bus_address = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--mcp" => {
+                let Some(port) = args.get(i + 1).and_then(|arg| arg.parse::<NonZeroU16>().ok())
+                else {
+                    eprintln!("wayluse daemon: --mcp requires a port from 1 to 65535");
+                    return 2;
+                };
+                mcp_port = Some(port);
+                i += 2;
+            }
             "--no-atspi" => {
                 cfg.no_atspi = true;
                 i += 1;
@@ -2713,7 +2775,7 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: wayluse daemon [-n <name>] [--socket <path>] [--browser-socket <path>] [--atspi-bus <addr>] [--no-atspi] [--no-wayland] [wayland-use flags...]"
+                    "usage: wayluse daemon [-n <name>] [--socket <path>] [--browser-socket <path>] [--atspi-bus <addr>] [--no-atspi] [--no-wayland] [--mcp <port>] [wayland-use flags...]"
                 );
                 return 0;
             }
@@ -2731,7 +2793,7 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
     cfg.socket_path =
         explicit_socket.unwrap_or_else(|| default_daemon_socket_path(Some(&cfg.name)));
 
-    match run_daemon(cfg) {
+    match run_daemon_with_options(cfg, None, mcp_port) {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("wayluse daemon: {err}");

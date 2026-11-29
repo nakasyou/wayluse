@@ -28,6 +28,8 @@
                 ./packages/wayluse-daemon/Cargo.toml
                 ./packages/wayluse-daemon/build.rs
                 ./packages/wayluse-daemon/src
+                ./packages/wayluse-mcp/Cargo.toml
+                ./packages/wayluse-mcp/src
                 ./packages/browser-extension-client/Cargo.toml
                 ./packages/browser-extension-client/src
                 (fileset.fileFilter (file: file.hasExt "c" || file.hasExt "h") ./packages/wayland-use)

@@ -68,6 +68,11 @@ fn main() {
             forward.extend(tail.iter().cloned());
             wayluse_daemon::run_daemon_cli(&forward)
         }
+        "mcp" => wayluse_daemon::run_mcp_cli(
+            sock_arg.as_deref().map(std::path::Path::new),
+            name_arg.as_deref(),
+            tail,
+        ),
         "connect" => {
             let mut forward = Vec::new();
             if let Some(ref s) = sock_arg {
