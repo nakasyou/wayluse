@@ -34,22 +34,23 @@ For the Sky-compatible JavaScript client, install the npm package and import fro
 ## Add the agent skill
 
 The [Wayluse skill](skills/wayluse/SKILL.md) includes setup instructions and
-references for both the CLI and Sky. Use a version of [GitHub CLI](https://cli.github.com/)
-that supports `gh skill`.
+references for both the CLI and Sky.
 
 Install the skill for Codex across your projects.
 
 ```sh
-gh skill install nakasyou/wayluse wayluse --agent codex --scope user
+npx skills add nakasyou/wayluse --skill wayluse --agent codex --global
 ```
 
-For Claude Code, use `--agent claude-code`. Use `--scope project` to install
-the skill in the current project instead.
+For Claude Code, use `--agent claude-code`. Omit `--global` to install
+the skill in the current project.
 
-To update an existing installation, run the following command.
+To update a global installation, run the following command. For a project
+installation, run it from the project directory with `--project` in place
+of `--global`.
 
 ```sh
-gh skill update wayluse
+npx skills update wayluse --global
 ```
 
 ## Run
