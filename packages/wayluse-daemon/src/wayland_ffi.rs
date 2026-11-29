@@ -35,6 +35,15 @@ pub fn spawn_wayland_thread(
     internal_ctl_sock: PathBuf,
     extra_args: Vec<String>,
 ) -> Result<thread::JoinHandle<i32>, String> {
+    spawn_wayland_thread_with_exit(name, internal_ctl_sock, extra_args, None)
+}
+
+pub(crate) fn spawn_wayland_thread_with_exit(
+    name: String,
+    internal_ctl_sock: PathBuf,
+    extra_args: Vec<String>,
+    notify_exit: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<thread::JoinHandle<i32>, String> {
     unsafe {
         std::env::set_var("WAYLUSE_INTERNAL_CTL_SOCK", &internal_ctl_sock);
     }
@@ -51,6 +60,7 @@ pub fn spawn_wayland_thread(
             for a in extra_args {
                 argv.push(OsString::from(a));
             }
+            let _notify_on_exit = notify_exit;
             run_legacy_cli(&argv)
         })
         .map_err(|e| format!("failed to spawn wayland-use thread: {e}"))?;
