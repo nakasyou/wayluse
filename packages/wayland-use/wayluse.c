@@ -54,6 +54,7 @@
 static int verbose;
 static int dump_enabled = 1;
 static volatile sig_atomic_t stop_flag;
+static volatile sig_atomic_t stop_notify_fd = -1;
 static volatile sig_atomic_t child_flag;
 static struct pointer_registry pointer_registry;
 static struct shot *shot_conn;
@@ -150,7 +151,15 @@ struct conn {
 	struct conn *next;
 };
 
-static void on_signal(int sig) { stop_flag = sig; }
+static void on_signal(int sig)
+{
+	stop_flag = sig;
+	int fd = stop_notify_fd;
+	if (fd >= 0) {
+		unsigned char byte = (unsigned char)sig;
+		(void)write(fd, &byte, 1);
+	}
+}
 static void on_sigchld(int sig) { (void)sig; child_flag = 1; }
 
 static void die(const char *msg)
@@ -4694,6 +4703,11 @@ static bool is_ctl_command(const char *cmd)
 int wayluse_c_stopped(void)
 {
 	return stop_flag != 0;
+}
+
+void wayluse_c_set_stop_notify_fd(int fd)
+{
+	stop_notify_fd = fd;
 }
 
 int wayland_use_run(int argc, char **argv)

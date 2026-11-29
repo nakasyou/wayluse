@@ -1,6 +1,7 @@
 use crate::atspi_ffi::{AtspiBridge, parse_atspi_native_id};
 use crate::wayland_ffi::{
-    forward_wayland_rpc, send_wayland_ctl_line, spawn_wayland_thread_with_exit, wayland_stopped,
+    forward_wayland_rpc, send_wayland_ctl_line, set_wayland_stop_notify_fd,
+    spawn_wayland_thread_with_exit, wayland_stopped,
 };
 use browser_extension_client::ax::{
     AxError, AxErrorCode, JsDialogInfo, ResolvedTarget, SnapshotEnvelope, SnapshotOptions,
@@ -16,11 +17,12 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, Shutdown, TcpListener};
 use std::num::NonZeroU16;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -2550,6 +2552,7 @@ fn run_daemon_with_options(
     }
 
     let mut wayland_handle: Option<thread::JoinHandle<i32>> = None;
+    let mut stop_notify = None;
     let internal_ctl_sock = if config.no_wayland {
         None
     } else if env::var_os("XDG_RUNTIME_DIR").is_some_and(|v| !v.is_empty()) {
@@ -2559,6 +2562,12 @@ fn run_daemon_with_options(
             wl_sock = PathBuf::from(format!("{}.wl.ctl", config.socket_path.display()));
         }
         let _ = fs::remove_file(&wl_sock);
+        let (stop_read, stop_write) = UnixStream::pair()
+            .map_err(|err| format!("failed to create stop notification socket: {err}"))?;
+        stop_write
+            .set_nonblocking(true)
+            .map_err(|err| format!("failed to configure stop notification: {err}"))?;
+        stop_notify = Some((stop_read, stop_write));
         match spawn_wayland_thread_with_exit(
             config.name.clone(),
             wl_sock.clone(),
@@ -2586,7 +2595,6 @@ fn run_daemon_with_options(
         )
     })?;
     let _cleanup = CleanupSocket(config.socket_path.clone());
-    let _ = listener.set_nonblocking(true);
     eprintln!(
         "wayluse-daemon: listening on {} (browser={})",
         config.socket_path.display(),
@@ -2596,38 +2604,80 @@ fn run_daemon_with_options(
         let _ = tx.send(config.socket_path.clone());
     }
 
+    let daemon_socket_path = config.socket_path.clone();
     let state = DaemonState::new(config, internal_ctl_sock.clone());
+    let shutdown = Arc::new(AtomicBool::new(false));
 
-    if let Some(mcp_listener) = mcp_listener {
+    let stop_monitor = if let Some((mut stop_read, mut stop_write)) = stop_notify {
+        set_wayland_stop_notify_fd(stop_write.as_raw_fd());
+        let shutdown_notify = Arc::clone(&shutdown);
+        let wake_path = daemon_socket_path.clone();
+        let wl_sock = internal_ctl_sock.clone();
+        if wayland_stopped() {
+            let _ = stop_write.write(&[0]);
+        }
+        let handle = thread::Builder::new()
+            .name("daemon-stop-notify".into())
+            .spawn(move || {
+                let mut byte = [0u8; 1];
+                if stop_read.read_exact(&mut byte).is_ok() {
+                    shutdown_notify.store(true, Ordering::SeqCst);
+                    if let Some(ref sock) = wl_sock {
+                        let _ = UnixStream::connect(sock);
+                    }
+                    let _ = UnixStream::connect(wake_path);
+                }
+            })
+            .map_err(|err| {
+                set_wayland_stop_notify_fd(-1);
+                format!("failed to spawn stop notification thread: {err}")
+            })?;
+        Some((stop_write, handle))
+    } else {
+        None
+    };
+
+    let result = if let Some(mcp_listener) = mcp_listener {
         let exit = wayland_exit_rx.filter(|_| wayland_handle.is_some());
         crate::mcp_http::run(listener, mcp_listener, exit, state, tokens)
-            .map_err(|err| format!("MCP event loop: {err}"))?;
+            .map_err(|err| format!("MCP event loop: {err}"))
     } else {
-        loop {
-            if wayland_stopped() || wayland_handle.as_ref().is_some_and(|h| h.is_finished()) {
-                break;
-            }
+        let monitor = wayland_handle.take().map(|handle| {
+            let shutdown_notify = Arc::clone(&shutdown);
+            let wake_path = daemon_socket_path;
+            thread::spawn(move || {
+                let _ = handle.join();
+                shutdown_notify.store(true, Ordering::SeqCst);
+                let _ = UnixStream::connect(wake_path);
+            })
+        });
+        while !shutdown.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((stream, _)) => accept_unix(stream, &state),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20));
+                Ok((stream, _)) => {
+                    if shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    accept_unix(stream, &state);
                 }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-    }
+        if let Some(monitor) = monitor {
+            let _ = monitor.join();
+        }
+        Ok(())
+    };
 
-    if (wayland_stopped() || wayland_handle.as_ref().is_some_and(|h| h.is_finished()))
-        && let Some(ref wl_sock) = internal_ctl_sock
-    {
-        // Wake poll() in the wayland-use thread if the signal hit a Rust thread.
-        let _ = UnixStream::connect(wl_sock);
-    }
-
-    if let Some(handle) = wayland_handle {
+    if result.is_ok() && let Some(handle) = wayland_handle {
         let _ = handle.join();
     }
-    Ok(())
+    if let Some((stop_write, handle)) = stop_monitor {
+        set_wayland_stop_notify_fd(-1);
+        let _ = stop_write.shutdown(Shutdown::Write);
+        let _ = handle.join();
+    }
+    result
 }
 
 pub(crate) fn accept_unix(stream: UnixStream, state: &Arc<DaemonState>) {

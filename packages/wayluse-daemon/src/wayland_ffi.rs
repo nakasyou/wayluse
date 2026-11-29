@@ -13,10 +13,15 @@ const LEGACY_API_VERSION: &str = "WayluseComputerUseIPC-1";
 unsafe extern "C" {
     fn wayland_use_run(argc: c_int, argv: *mut *mut c_char) -> c_int;
     fn wayluse_c_stopped() -> c_int;
+    fn wayluse_c_set_stop_notify_fd(fd: c_int);
 }
 
 pub fn wayland_stopped() -> bool {
     unsafe { wayluse_c_stopped() != 0 }
+}
+
+pub fn set_wayland_stop_notify_fd(fd: c_int) {
+    unsafe { wayluse_c_set_stop_notify_fd(fd) }
 }
 
 pub fn run_legacy_cli(args: &[OsString]) -> i32 {

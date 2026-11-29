@@ -16,3 +16,9 @@ wayluse-daemon = { path = "../wayluse-daemon" }
 name = "wayluse_rpc"
 crate-type = ["rlib", "staticlib"]
 path = "src/rpc.rs"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
