@@ -1,6 +1,6 @@
 {
   "name": "@nakasyou/wayluse-linux-arm64",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Wayluse native executable for Linux arm64 (glibc)",
   "license": "MIT",
   "repository": {
