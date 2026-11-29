@@ -58,6 +58,8 @@ wayluse launch -- code
 
 Daemon options (`wayluse daemon ...`): `-n NAME` socket name (default `wayluse`), `-u NAME` upstream display, `-X auto|off|:N` managed X11 via on-demand `xwayland-satellite` (default `auto`), `-D auto|off` D-Bus FileChooser portal proxy (default `auto`), `-x N` raw X11 dump mode, `-q` no protocol dump, `-v` verbose, `-- command` spawn under the proxy (sets both `WAYLAND_DISPLAY` and `DISPLAY`).
 
+To keep the daemon running as part of your graphical session, use a systemd user service. On non-Nix systems `wayluse service install` can create and enable it; NixOS and Home Manager users should declare the service in their configuration. See [Running the Wayluse daemon persistently](docs/daemon-persistence.md).
+
 ## Input injection
 
 ```sh

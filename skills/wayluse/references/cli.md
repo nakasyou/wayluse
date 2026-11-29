@@ -4,14 +4,15 @@ Prefix the commands below with `wayluse`. The global options go before the comma
 
 ## Daemon, connect, browser-host, and app launch
 
-| Command                                                        | Operation                                                                                                                                                   |
-| -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `daemon [options] [-- command args...]`                        | Run the unified Rust daemon (Wayland proxy FFI + browser bridge + AX `SnapshotStore`) in the foreground. An optional command starts under the proxy.        |
-| `connect [--socket PATH] [-n NAME] [--framing ndjson\|framed]` | Bridge `stdin`/`stdout` (default NDJSON JSON-RPC 2.0) to the running `wayluse-daemon` socket. Used by `sky` and external stdio clients.                     |
-| `browser-host [--socket PATH]`                                 | Run the Chrome Native Messaging host (`com.wayluse.browser`), relaying 4-byte framed JSON-RPC between Chrome and `host.sock`.                               |
-| `launch [-n NAME or -s SOCKET] [--] command [args...]`         | Start an app under the running proxy. If no daemon is running and no explicit socket path was supplied, Wayluse starts a temporary quiet proxy for the app. |
-| `display`                                                      | Report the proxy's Wayland socket, managed X11 display, and D-Bus address when available.                                                                   |
-| `list`                                                         | List windows connected through the proxy that can receive injected input.                                                                                   |
+| Command                                                          | Operation                                                                                                                                                   |
+| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `daemon [options] [-- command args...]`                          | Run the unified Rust daemon (Wayland proxy FFI + browser bridge + AX `SnapshotStore`) in the foreground. An optional command starts under the proxy.        |
+| `connect [--socket PATH] [-n NAME] [--framing ndjson\|framed]`   | Bridge `stdin`/`stdout` (default NDJSON JSON-RPC 2.0) to the running `wayluse-daemon` socket. Used by `sky` and external stdio clients.                     |
+| `browser-host [--socket PATH]`                                   | Run the Chrome Native Messaging host (`com.wayluse.browser`), relaying 4-byte framed JSON-RPC between Chrome and `host.sock`.                               |
+| `service install\|uninstall\|start\|stop\|restart\|status\|logs` | Manage the default daemon as a systemd user service. `install` is intended for non-Nix systems; use declarative user services on NixOS/Home Manager.        |
+| `launch [-n NAME or -s SOCKET] [--] command [args...]`           | Start an app under the running proxy. If no daemon is running and no explicit socket path was supplied, Wayluse starts a temporary quiet proxy for the app. |
+| `display`                                                        | Report the proxy's Wayland socket, managed X11 display, and D-Bus address when available.                                                                   |
+| `list`                                                           | List windows connected through the proxy that can receive injected input.                                                                                   |
 
 Daemon options
 
