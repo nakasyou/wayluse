@@ -153,10 +153,11 @@ For either installation method, if your compositor does not start
 
 ## Limitations
 
-- Pointers track the app's Wayland surface, not global screen coordinates.
-- Hovering a pointer shows no label; the overlay region is click-through.
-- Depending on client/compositor init order, a pointer may sit in `pointer-pending` until an object ID is free. Clicks are still sent.
-- If the app requests an ID that collides with a reserved overlay ID, `wayluse` swaps in a spare ID, re-attaches the subsurface, or recreates the overlay surface. Otherwise it releases the reservation and the pointer may be invisible until the app frees enough IDs.
-- After releasing reserved IDs, if FD ordering cannot be determined (e.g. unknown extensions), re-showing the pointer is deferred to protect the app's traffic: `pointer-pending: unknown FD ordering`.
-- If the compositor only offers `wl_shm` version 1 and the app does not use `wl_shm`, drawing waits until the app frees one ID, then retries automatically.
-- Moving the overlay waits for the parent surface's commit, so pointer motion can briefly lag depending on the app's drawing state.
+- **Opening a new app still takes focus.** Wayluse can inspect and control apps that are already running without moving your focus, but launching a new app (or opening a new window) activates that window and takes focus away from the app you were using.
+- **Pointers are per-window, not global.** A virtual pointer tracks the target app's Wayland surface, so its coordinates are relative to that window, not to the whole screen.
+- **Pointer overlays are minimal.** Hovering a virtual pointer shows no label, and the overlay region is click-through. Moving the overlay also waits for the parent surface's commit, so pointer motion can briefly lag depending on the app's drawing state.
+- **The pointer overlay can be temporarily invisible.** The overlay needs spare Wayland object IDs, and an app may not always have one free:
+  - A pointer may stay in `pointer-pending` until the app frees an object ID. Input such as clicks is still sent while the pointer is hidden.
+  - If the app requests an ID that Wayluse reserved for the overlay, Wayluse swaps in a spare ID, re-attaches the subsurface, or recreates the overlay surface. If none of these is possible, it releases the reservation, and the pointer stays invisible until the app frees enough IDs.
+  - After releasing reserved IDs, if Wayluse cannot determine FD ordering (for example, when the app uses unknown extensions), it defers re-showing the pointer to avoid corrupting the app's protocol traffic. The pointer reports `pointer-pending: unknown FD ordering`.
+  - If the compositor only offers `wl_shm` version 1 and the app does not use `wl_shm`, drawing waits until the app frees one ID, then retries automatically.
