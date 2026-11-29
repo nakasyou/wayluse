@@ -1,6 +1,10 @@
 <div align="center">
 
-# <img src="./.github/logo.svg" align="center" alt="Wayluse" width="500" height="auto" >
+# <picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./.github/logo.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./.github/logo-light.svg">
+  <img src="./.github/logo-light.svg" align="center" alt="Wayluse" width="500" height="auto">
+</picture>
 
 "Standard-Level" Computer Use for Wayland.
 
