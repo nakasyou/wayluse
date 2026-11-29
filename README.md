@@ -2,9 +2,9 @@
 
   # <img src="./.github/logo.svg" align="center" alt="Wayluse" width="500" height="auto" >
 
-</div>
+  "Standard-Level" Computer Use for Wayland.
 
-"Standard-Level" Computer Use for Wayland.
+</div>
 
 ## Features
 
@@ -135,8 +135,21 @@ For either installation method, if your compositor does not start
 
 ## Comparison
 
+| Project | AT-SPI | X11 Apps | Wayland | Standalone Focus | Compositors | CDP | Direct File Picker |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Wayluse | ✅ | ✅ | ✅ | ✅ | Any | ✅ | ✅ |
+| xdotool | ✅ | ✅ | ❌ | ❌ | X11 only | ❌ | ❌ |
+| x11vnc | ✅ | ✅ | ❌ | ❌ | X11 only | ❌ | ❌ |
+| [agent-browser](https://github.com/vercel-labs/agent-browser) | ❌ | — | — | — | — | ✅ | ✅ |
+| [agent-desktop](https://github.com/vercel-labs/agent-desktop) | ✅ | ✅ | ✅ | △ [1] | X11 and GNOME Wayland (documented) | ❌ | ❌ |
+| [Cua Driver](https://github.com/trycua/cua/blob/main/docs/content/docs/cua-driver/quickstart.mdx) | ✅ | ✅ | ✅ | △ [2] | X11, XWayland, limited native Wayland | ✅ | ❌ |
+| [computer-use-linux](https://github.com/agent-sh/computer-use-linux) | ✅ | ✅ | ✅ | △ [3] | GNOME, KDE Plasma, Hyprland, Niri, COSMIC, Sway, labwc, other wlroots compositors | ✅ | ❌ |
+| [ChatGPT Community](https://github.com/bruglet/chatgpt-desktop-linux/blob/main/docs/linux-computer-use.md) | ✅ | ✅ | ✅ | △ [4] | GNOME, KDE Plasma, Hyprland, Niri, COSMIC, Sway, labwc, other wlroots compositors | ✅ | ❌ |
 
-
+- [1] **agent-desktop** can run actions exposed by the target app through AT-SPI without moving desktop focus.
+- [2] **Cua Driver** can deliver some actions in the background depending on the app, operation, and compositor. For example, an AT-SPI click can work where a keyboard shortcut needs focus.
+- [3] **computer-use-linux** can send background input when it has a route to the target, such as a compatible compositor, an editable AT-SPI element, or a browser tab with DevTools configured.
+- [4] **ChatGPT Community** supports background keyboard input on Hyprland when its optional Linux Computer Use backend and Hyprland background mode are enabled.
 
 ## Limitations
 
