@@ -179,11 +179,26 @@ impl DaemonState {
         })
     }
 
-    pub(crate) fn handle_mcp(&self, message: &[u8]) -> Option<Value> {
-        wayluse_mcp::handle(message, env!("CARGO_PKG_VERSION"), || json!({
-            "version": DAEMON_VERSION,
-            "waylandAvailable": self.internal_wayland_sock.is_some(),
-        }))
+    pub(crate) fn handle_mcp(self: &Arc<Self>, message: &[u8]) -> Option<Value> {
+        wayluse_mcp::handle(message, env!("CARGO_PKG_VERSION"), |call| {
+            let request = match call {
+                wayluse_mcp::Call::Status => return Ok(json!({
+                    "version": DAEMON_VERSION,
+                    "waylandAvailable": self.internal_wayland_sock.is_some(),
+                })),
+                wayluse_mcp::Call::Native(line) => json!({
+                    "id": 1, "method": "wayluse/command", "params": {"line": line}
+                }),
+                wayluse_mcp::Call::Rpc { method, params } => json!({
+                    "id": 1, "method": method, "params": params
+                }),
+            };
+            let reply = self.dispatch_request(&request);
+            if let Some(error) = reply.get("error") {
+                return Err(error["message"].as_str().unwrap_or("Daemon operation failed").to_owned());
+            }
+            Ok(reply["result"].clone())
+        })
     }
 
     fn ensure_browser(self: &Arc<Self>) -> Result<BrowserExtensionClient, AxError> {

@@ -1,15 +1,21 @@
+mod tools;
+
 use serde_json::{Value, json};
+pub use tools::Call;
 
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
-const STATUS_TOOL: &str = "daemon_status";
 
 pub fn supports_version(version: &str) -> bool {
     matches!(version, PROTOCOL_VERSION | "2025-06-18")
 }
 
-pub fn handle(body: &[u8], server_version: &str, status: impl FnOnce() -> Value) -> Option<Value> {
+pub fn handle(
+    body: &[u8],
+    server_version: &str,
+    execute: impl FnOnce(Call) -> Result<Value, String>,
+) -> Option<Value> {
     let Ok(message) = serde_json::from_slice::<Value>(body) else {
         return Some(error(&Value::Null, -32700, "Parse error"));
     };
@@ -58,26 +64,18 @@ pub fn handle(body: &[u8], server_version: &str, status: impl FnOnce() -> Value)
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({
-            "tools": [{
-                "name": STATUS_TOOL,
-                "description": "Get the daemon version and whether its Wayland proxy is available.",
-                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
-                "annotations": {"readOnlyHint": true, "openWorldHint": false}
-            }]
-        }),
+        "tools/list" => json!({"tools": tools::list()}),
         "tools/call" => {
-            let params = params.unwrap_or(&Value::Null);
-            if params.get("name").and_then(Value::as_str) != Some(STATUS_TOOL) {
-                return Some(error(id, -32602, "Unknown or missing tool name"));
+            let call = match tools::parse(params.unwrap_or(&Value::Null)) {
+                Ok(call) => call,
+                Err(reason) => return Some(error(id, -32602, &reason)),
+            };
+            match execute(call) {
+                Ok(value) => json!({"content": [{"type": "text", "text": value.to_string()}]}),
+                Err(reason) => {
+                    json!({"isError": true, "content": [{"type": "text", "text": reason}]})
+                }
             }
-            if params
-                .get("arguments")
-                .is_some_and(|args| !args.as_object().is_some_and(|args| args.is_empty()))
-            {
-                return Some(error(id, -32602, "daemon_status takes no arguments"));
-            }
-            json!({"content": [{"type": "text", "text": status().to_string()}]})
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };
@@ -101,7 +99,7 @@ mod tests {
         let reply = handle(
             br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
             "test-version",
-            || panic!("initialize must not read daemon status"),
+            |_| panic!("initialize must not read daemon status"),
         )
         .unwrap();
         assert_eq!(reply["result"]["protocolVersion"], "2025-06-18");
@@ -109,7 +107,7 @@ mod tests {
         let reply = handle(
             br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
             "test-version",
-            || panic!("notifications must not read daemon status"),
+            |_| panic!("notifications must not read daemon status"),
         );
         assert_eq!(reply, None);
     }
@@ -119,7 +117,10 @@ mod tests {
         let reply = handle(
             br#"{"jsonrpc":"2.0","id":"status","method":"tools/call","params":{"name":"daemon_status"}}"#,
             "test-version",
-            || json!({"waylandAvailable": false}),
+            |call| {
+                assert!(matches!(call, Call::Status));
+                Ok(json!({"waylandAvailable": false}))
+            },
         )
         .unwrap();
         assert_eq!(reply["id"], "status");
@@ -131,7 +132,7 @@ mod tests {
         let reply = handle(
             br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wayluse/command"}}"#,
             "test-version",
-            || panic!("unknown tools must not read daemon status"),
+            |_| panic!("unknown tools must not read daemon status"),
         )
         .unwrap();
         assert_eq!(reply["error"]["code"], -32602);

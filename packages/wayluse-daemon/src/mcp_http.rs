@@ -34,6 +34,7 @@ pub(crate) fn run(
             let mut hangup = signal(SignalKind::hangup())?;
             let mut quit = signal(SignalKind::quit())?;
             let connections = Arc::new(Semaphore::new(64));
+            let workers = Arc::new(Semaphore::new(64));
             let wayland_exit = async {
                 match wayland_exit {
                     Some(exit) => {
@@ -65,10 +66,11 @@ pub(crate) fn run(
                     } => {
                         let (stream, permit) = accepted?;
                         let state = Arc::clone(&state);
+                        let workers = Arc::clone(&workers);
                         tokio::spawn(async move {
                             let _permit = permit;
                             let service = service_fn(|req| async {
-                                Ok::<_, Infallible>(respond(req, addr.port(), &state).await)
+                                Ok::<_, Infallible>(respond(req, addr.port(), Arc::clone(&state), Arc::clone(&workers)).await)
                             });
                             let _ = http1::Builder::new()
                                 .header_read_timeout(None)
@@ -85,7 +87,12 @@ pub(crate) fn run(
 
 type HttpResponse = Response<Full<Bytes>>;
 
-async fn respond(req: Request<Incoming>, port: u16, state: &DaemonState) -> HttpResponse {
+async fn respond(
+    req: Request<Incoming>,
+    port: u16,
+    state: Arc<DaemonState>,
+    workers: Arc<Semaphore>,
+) -> HttpResponse {
     let headers = req.headers();
     let address = format!("127.0.0.1:{port}");
     let localhost = format!("localhost:{port}");
@@ -141,12 +148,28 @@ async fn respond(req: Request<Incoming>, port: u16, state: &DaemonState) -> Http
         }
         Err(_) => return empty(StatusCode::BAD_REQUEST),
     };
-    match state.handle_mcp(&body) {
-        Some(message) => Response::builder()
+    // Native and browser IPC can block. Keep those calls off the I/O loop.
+    let Ok(permit) = workers.try_acquire_owned() else {
+        return empty(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let (reply, result) = oneshot::channel();
+    if std::thread::Builder::new()
+        .name("daemon-mcp-request".into())
+        .spawn(move || {
+            let _permit = permit;
+            let _ = reply.send(state.handle_mcp(&body));
+        })
+        .is_err()
+    {
+        return empty(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    match result.await {
+        Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(Some(message)) => Response::builder()
             .header(CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(message.to_string())))
             .unwrap(),
-        None => empty(StatusCode::ACCEPTED),
+        Ok(None) => empty(StatusCode::ACCEPTED),
     }
 }
 
