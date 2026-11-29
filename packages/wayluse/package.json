@@ -1,6 +1,6 @@
 {
   "name": "wayluse",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Wayland computer-use CLI and Sky-compatible client",
   "license": "MIT",
   "repository": {
@@ -38,8 +38,8 @@
     "vite-plus": "catalog:"
   },
   "optionalDependencies": {
-    "@nakasyou/wayluse-linux-arm64": "0.1.0",
-    "@nakasyou/wayluse-linux-x64": "0.1.0"
+    "@nakasyou/wayluse-linux-arm64": "0.2.0",
+    "@nakasyou/wayluse-linux-x64": "0.2.0"
   },
   "engines": {
     "node": ">=22.18.0"
