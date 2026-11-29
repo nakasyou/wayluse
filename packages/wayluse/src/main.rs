@@ -68,6 +68,7 @@ fn main() {
             forward.extend(tail.iter().cloned());
             wayluse_daemon::run_daemon_cli(&forward)
         }
+        "mcp-token" => wayluse_daemon::run_mcp_token_cli(tail),
         "mcp" => wayluse_daemon::run_mcp_cli(
             sock_arg.as_deref().map(std::path::Path::new),
             name_arg.as_deref(),

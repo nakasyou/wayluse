@@ -2509,13 +2509,14 @@ pub fn run_daemon_with_ready(
     config: DaemonConfig,
     ready_tx: Option<mpsc::Sender<PathBuf>>,
 ) -> Result<(), String> {
-    run_daemon_with_options(config, ready_tx, None)
+    run_daemon_with_options(config, ready_tx, None, None)
 }
 
 fn run_daemon_with_options(
     config: DaemonConfig,
     ready_tx: Option<mpsc::Sender<PathBuf>>,
     mcp_port: Option<NonZeroU16>,
+    tokens: Option<crate::mcp_tokens::TokenStore>,
 ) -> Result<(), String> {
     let mcp_listener = mcp_port
         .map(|port| {
@@ -2599,7 +2600,7 @@ fn run_daemon_with_options(
 
     if let Some(mcp_listener) = mcp_listener {
         let exit = wayland_exit_rx.filter(|_| wayland_handle.is_some());
-        crate::mcp_http::run(listener, mcp_listener, exit, state)
+        crate::mcp_http::run(listener, mcp_listener, exit, state, tokens)
             .map_err(|err| format!("MCP event loop: {err}"))?;
     } else {
         loop {
@@ -2735,6 +2736,7 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
     let mut cfg = DaemonConfig::default();
     let mut explicit_socket: Option<PathBuf> = None;
     let mut mcp_port = None;
+    let mut token_path = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -2780,6 +2782,14 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
                 mcp_port = Some(port);
                 i += 2;
             }
+            "--mcp-token-store" => {
+                let Some(path) = args.get(i + 1) else {
+                    eprintln!("wayluse daemon: --mcp-token-store requires a directory");
+                    return 2;
+                };
+                token_path = Some(PathBuf::from(path));
+                i += 2;
+            }
             "--no-atspi" => {
                 cfg.no_atspi = true;
                 i += 1;
@@ -2790,7 +2800,7 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: wayluse daemon [-n <name>] [--socket <path>] [--browser-socket <path>] [--atspi-bus <addr>] [--no-atspi] [--no-wayland] [--mcp <port>] [wayland-use flags...]"
+                    "usage: wayluse daemon [-n <name>] [--socket <path>] [--browser-socket <path>] [--atspi-bus <addr>] [--no-atspi] [--no-wayland] [--mcp <port> [--mcp-token-store <directory>]] [wayland-use flags...]"
                 );
                 return 0;
             }
@@ -2808,7 +2818,18 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
     cfg.socket_path =
         explicit_socket.unwrap_or_else(|| default_daemon_socket_path(Some(&cfg.name)));
 
-    match run_daemon_with_options(cfg, None, mcp_port) {
+    if token_path.is_some() && mcp_port.is_none() {
+        eprintln!("wayluse daemon: --mcp-token-store requires --mcp");
+        return 2;
+    }
+    let tokens = match token_path.as_deref().map(crate::mcp_tokens::TokenStore::open).transpose() {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            eprintln!("wayluse daemon: cannot open MCP token store: {err}");
+            return 2;
+        }
+    };
+    match run_daemon_with_options(cfg, None, mcp_port, tokens) {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("wayluse daemon: {err}");

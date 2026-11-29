@@ -1,8 +1,9 @@
 use crate::daemon::{DaemonState, accept_unix};
+use crate::mcp_tokens::TokenStore;
 use crate::wayland_ffi::wayland_stopped;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{ALLOW, CONTENT_TYPE, HOST, ORIGIN};
+use hyper::header::{ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTICATE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -20,7 +21,9 @@ pub(crate) fn run(
     http: std::net::TcpListener,
     wayland_exit: Option<oneshot::Receiver<()>>,
     state: Arc<DaemonState>,
+    tokens: Option<TokenStore>,
 ) -> io::Result<()> {
+    let tokens = tokens.map(Arc::new);
     unix.set_nonblocking(true)?;
     let addr = http.local_addr()?;
     tokio::runtime::Builder::new_current_thread()
@@ -67,10 +70,11 @@ pub(crate) fn run(
                         let (stream, permit) = accepted?;
                         let state = Arc::clone(&state);
                         let workers = Arc::clone(&workers);
+                        let tokens = tokens.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let service = service_fn(|req| async {
-                                Ok::<_, Infallible>(respond(req, addr.port(), Arc::clone(&state), Arc::clone(&workers)).await)
+                                Ok::<_, Infallible>(respond(req, addr.port(), Arc::clone(&state), Arc::clone(&workers), tokens.as_deref()).await)
                             });
                             let _ = http1::Builder::new()
                                 .header_read_timeout(None)
@@ -92,6 +96,7 @@ async fn respond(
     port: u16,
     state: Arc<DaemonState>,
     workers: Arc<Semaphore>,
+    tokens: Option<&TokenStore>,
 ) -> HttpResponse {
     let headers = req.headers();
     let address = format!("127.0.0.1:{port}");
@@ -108,6 +113,17 @@ async fn respond(
 
     if req.uri().path() != "/mcp" {
         return empty(StatusCode::NOT_FOUND);
+    }
+    if let Some(tokens) = tokens {
+        let mut values = headers.get_all(AUTHORIZATION).iter();
+        let bearer = values.next().and_then(|value| value.to_str().ok());
+        if values.next().is_some() || !tokens.authorizes(bearer) {
+            return Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(WWW_AUTHENTICATE, "Bearer")
+                .body(Full::default())
+                .unwrap();
+        }
     }
     if req.method() != Method::POST {
         let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);

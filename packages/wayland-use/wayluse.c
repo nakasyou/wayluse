@@ -4333,6 +4333,7 @@ static void usage(FILE *f)
 		"Daemon & launching:\n"
 		"  daemon [opts]                 run the proxy daemon (see: wayluse daemon -h)\n"
 		"  mcp                           serve MCP over stdio using the running daemon\n"
+		"  mcp-token --store PATH ...    issue, list, or revoke HTTP MCP tokens\n"
 		"  launch [--] <cmd> [args...]   run an app under the daemon (or a temporary proxy)\n"
 		"\n"
 		"Control commands:\n"

@@ -60,6 +60,28 @@ Daemon options (`wayluse daemon ...`): `-n NAME` socket name (default `wayluse`)
 
 To keep the daemon running as part of your graphical session, use a systemd user service. On non-Nix systems `wayluse service install` can create and enable it; NixOS and Home Manager users should declare the service in their configuration. See [Running the Wayluse daemon persistently](docs/daemon-persistence.md).
 
+## Pair an HTTP MCP client
+
+Use a private token directory to require a bearer token on the HTTP MCP endpoint.
+
+```sh
+mkdir -p "$HOME/.local/state/wayluse"
+store="$HOME/.local/state/wayluse/mcp-tokens"
+wayluse daemon --mcp 17890 --mcp-token-store "$store"
+```
+
+From another terminal, set `store` to the same directory and run
+`wayluse mcp-token --store "$store" issue`. Copy its output into the client's `Authorization: Bearer <token>` header. Treat the
+output as a password and use HTTPS when forwarding HTTP MCP beyond loopback.
+
+Use `wayluse mcp-token --store "$store" list` to list token IDs. The ID is
+the part of the token before the dot. Run
+`wayluse mcp-token --store "$store" revoke <id>` to deny future requests
+using that token without restarting the daemon. Tokens remain valid until
+revoked. The token directory stores hashes.
+
+`wayluse mcp` over stdio still uses local Unix socket permissions.
+
 ## Input injection
 
 ```sh
