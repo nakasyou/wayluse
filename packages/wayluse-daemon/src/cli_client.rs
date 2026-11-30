@@ -1,4 +1,5 @@
 use crate::daemon::default_daemon_socket_path;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use browser_extension_client::framing::{encode_frame, read_frame};
 use serde_json::{Map, Value, json};
 use std::io::{BufReader, Write};
@@ -210,7 +211,7 @@ fn parse_flags(args: &[String]) -> Flags {
 pub fn run_ax_cli(sock_override: Option<&Path>, name_override: Option<&str>, args: &[String]) -> i32 {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         eprintln!(
-            "usage: wayluse <surfaces|open|snap|click|fill|type|paste|key|select|scroll|drag|action|dialog|network|console|picker> [args...]"
+            "usage: wayluse <surfaces|open|snap|screenshot|click|fill|type|paste|key|select|scroll|drag|action|dialog|network|console|picker> [args...]"
         );
         return 0;
     }
@@ -218,7 +219,7 @@ pub fn run_ax_cli(sock_override: Option<&Path>, name_override: Option<&str>, arg
     let (cmd, rest) = if args[0] == "ax" {
         if args.len() < 2 || args[1] == "--help" || args[1] == "-h" {
             eprintln!(
-                "usage: wayluse ax <surfaces|open|snap|click|fill|type|paste|key|select|scroll|drag|action|dialog|network|console|picker> [args...]"
+                "usage: wayluse ax <surfaces|open|snap|screenshot|click|fill|type|paste|key|select|scroll|drag|action|dialog|network|console|picker> [args...]"
             );
             return if args.len() >= 2 { 0 } else { 2 };
         }
@@ -233,6 +234,29 @@ pub fn run_ax_cli(sock_override: Option<&Path>, name_override: Option<&str>, arg
         .unwrap_or_else(|| default_daemon_socket_path(name_override));
 
     let arg = |idx: usize| flags.positionals.get(idx).map(String::as_str);
+
+    if cmd == "screenshot" {
+        if matches!(rest, [flag] if flag == "--help" || flag == "-h") {
+            println!("usage: wayluse screenshot -t tab:<id> <path.png>");
+            return 0;
+        }
+        let tab_id = flags
+            .target
+            .as_deref()
+            .and_then(|target| target.strip_prefix("tab:"))
+            .and_then(|id| id.parse::<u32>().ok());
+        let (Some(tab_id), [path]) = (tab_id, flags.positionals.as_slice()) else {
+            eprintln!("usage: wayluse screenshot -t tab:<id> <path.png>");
+            return 2;
+        };
+        return match save_tab_screenshot(&sock, tab_id, Path::new(path)) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("wayluse screenshot: {err}");
+                1
+            }
+        };
+    }
 
     let (method, params) = match cmd {
         "surfaces" => ("ax/surfaces", json!({})),
@@ -506,4 +530,27 @@ pub fn run_ax_cli(sock_override: Option<&Path>, name_override: Option<&str>, arg
             1
         }
     }
+}
+
+fn save_tab_screenshot(sock: &Path, tab_id: u32, path: &Path) -> Result<(), String> {
+    let result = daemon_rpc(
+        sock,
+        "browser/command",
+        json!({
+            "type": "tab_screenshot",
+            "tab_id": tab_id.to_string(),
+            "browser_id": "default",
+        }),
+    )?;
+    let encoded = result
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or("browser did not return screenshot data")?;
+    let png = STANDARD
+        .decode(encoded)
+        .map_err(|err| format!("invalid screenshot data: {err}"))?;
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("browser screenshot is not a PNG".into());
+    }
+    std::fs::write(path, png).map_err(|err| format!("cannot write {}: {err}", path.display()))
 }

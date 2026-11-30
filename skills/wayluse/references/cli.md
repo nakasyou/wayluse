@@ -40,6 +40,7 @@ All `@<snap>:<id>` refs resolve through the daemon's shared `SnapshotStore`, inf
 | Command                                                                                                                                   | Operation                                                                                                                                                                            |
 | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `surfaces [--json]`                                                                                                                       | List Wayland windows (`win:<id>`) and browser extension tabs (`tab:<id>`) in one view.                                                                                               |
+| `screenshot -t tab:<id> PATH`                                                                                                             | Save the visible page of a Chrome tab or popup as PNG. Requires the connected Chrome extension and native host.                                                                      |
 | `open <url> [--claim <tabId>] [-i] [--capture-network] [--json]`                                                                          | Create (or claim) a browser tab, optionally start network capture, navigate to `<url>`, wait for AX quiet, and print its initial snapshot.                                           |
 | `snap [-t SURFACE] [-i] [-c\|--no-compact] [--skeleton [N]] [--deep] [--root @REF] [-q Q] [--diff] [--json]`                              | Capture an accessibility snapshot. `-i` keeps interactive/context nodes, `-c` compacts wrappers, `--deep` grafts CDP trees inline at `[subsurface=tab:<id>]`, `--diff` shows deltas. |
 | `fill <@ref> <text> [-t SURFACE]`                                                                                                         | Focus the DOM node or editable AT-SPI widget, set its value, and dispatch `input`/`change` events.                                                                                   |
@@ -85,6 +86,11 @@ All `@<snap>:<id>` refs resolve through the daemon's shared `SnapshotStore`, inf
 | `focus back`    | Restore real focus to the previously activated window.                                                                                             |
 
 `toplevels` and `focus` require the compositor to expose `zwlr_foreign_toplevel_manager_v1`.
+
+To capture a browser tab or popup, find its `tab:<id>` with `wayluse surfaces`,
+then run `wayluse screenshot -t tab:<id> ./popup.png`. The Chrome extension
+must be connected through `wayluse browser-host`. The command also works
+with `wayluse daemon --no-wayland`.
 
 For clicking positions read from `shot` output — scale conversion, accuracy limits, and verification — see [Coordinates](coordinates.md).
 

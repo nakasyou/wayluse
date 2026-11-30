@@ -692,11 +692,14 @@ struct shot *shot_connect(const char *path)
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
 	if (strlen(path) >= sizeof(addr.sun_path)) {
 		close(fd);
+		errno = ENAMETOOLONG;
 		return NULL;
 	}
 	strcpy(addr.sun_path, path);
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		int error = errno;
 		close(fd);
+		errno = error;
 		return NULL;
 	}
 	int fl = fcntl(fd, F_GETFL);

@@ -59,6 +59,20 @@ wayluse console logs -t tab:42 --level error,warn
 wayluse dialog accept -t tab:42
 ```
 
+With the Chrome extension connected through `wayluse browser-host`, run
+`wayluse surfaces` to find a tab or popup and save its visible page with
+`wayluse screenshot -t tab:<id> ./popup.png`. This works with a browser-only
+daemon. Use `wayluse shot` for a Wayland window and `wayluse screen` for the
+composited desktop.
+
+If the service cannot connect for `screen`, compare the upstream path in
+`journalctl --user -u wayluse.service -b` with `WAYLAND_DISPLAY` in the graphical
+shell, `systemctl --user show-environment`, and the sockets in `XDG_RUNTIME_DIR`.
+To test a specific display while keeping the browser connection active, start
+`wayluse daemon -n wayluse-diagnose -s "$XDG_RUNTIME_DIR/wayluse-diagnose.ctl" -u "$WAYLAND_DISPLAY" -X off`
+and use `wayluse -s "$XDG_RUNTIME_DIR/wayluse-diagnose.ctl" screen /tmp/wayluse-diagnose.png`
+from another terminal.
+
 Once a snapshot has been taken, `@<snap>:<id>` automatically routes to its originating surface without `-t` (executing semantic AT-SPI or CDP actions first and falling back to background Wayland pointer/keyboard input). Stale snapshots or page navigations fail closed (`STALE_EPOCH` / `STALE_REF`).
 
 ## Sky

@@ -62,7 +62,7 @@ systemctl --user start wayluse.service
 For niri, for example:
 
 ```kdl
-spawn-at-startup "sh" "-lc" "systemctl --user import-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS PATH; systemctl --user start wayluse.service"
+spawn-at-startup "sh" "-lc" "systemctl --user import-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS PATH && systemctl --user start wayluse.service"
 ```
 
 For compositor-native systemd integration (for example Home Manager's Sway or Hyprland integration), enable that integration instead; it normally imports the important session variables before reaching the graphical session target.
@@ -73,6 +73,44 @@ Verify the result from inside the graphical session:
 wayluse service status
 wayluse display
 ```
+
+### Wayland connection troubleshooting
+
+Both the generated service and a pairing drop-in that runs `wayluse daemon`
+inherit the session environment from the user manager. The daemon uses
+`-u NAME_OR_PATH` first, then `WAYLAND_DISPLAY` from its startup environment.
+With neither set, it checks for a single connectable `wayland-N` socket in
+`XDG_RUNTIME_DIR`. Multiple candidates require an explicit selection. The
+next `wayluse screen` retries failed connections, including when the socket
+appears after the daemon starts.
+
+If screen capture fails, compare the daemon's logged upstream path, the
+graphical shell's display, the user manager's environment, and the available
+sockets:
+
+```sh
+journalctl --user -u wayluse.service -b
+printf '%s\n' "$WAYLAND_DISPLAY"
+systemctl --user show-environment | grep '^WAYLAND_DISPLAY='
+ls -l "$XDG_RUNTIME_DIR"/wayland-*
+```
+
+A connection error includes the attempted path and OS error. A message about
+screencopy support means the daemon connected but the compositor could not
+provide screen capture. If the manager environment changed after the service
+started, import it from the graphical session and restart the service to apply it.
+To set the upstream explicitly, add `-u NAME_OR_PATH` to the effective
+`ExecStart` command and preserve any existing pairing flags. To test a display
+without interrupting the running daemon or its browser connection, use a separate
+name and control socket:
+
+```sh
+wayluse daemon -n wayluse-diagnose -s "$XDG_RUNTIME_DIR/wayluse-diagnose.ctl" -u "$WAYLAND_DISPLAY" -X off
+# In another terminal:
+wayluse -s "$XDG_RUNTIME_DIR/wayluse-diagnose.ctl" screen /tmp/wayluse-diagnose.png
+```
+
+Use `wayluse daemon --no-wayland` for browser-only operation.
 
 ## NixOS and Home Manager
 
