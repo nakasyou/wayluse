@@ -98,8 +98,8 @@ fn main() {
                 wayluse_daemon::run_service_cli(tail)
             }
         }
-        "surfaces" | "snap" | "snapshot" | "open" | "fill" | "dialog" | "network" | "console"
-        | "ax" => {
+        "surfaces" | "snap" | "snapshot" | "screenshot" | "open" | "fill" | "dialog"
+        | "network" | "console" | "ax" => {
             let sock_path = sock_arg.as_deref().map(PathBuf::from);
             wayluse_daemon::cli_client::run_ax_cli(
                 sock_path.as_deref(),

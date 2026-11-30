@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+base64 = "0.22"
 browser-extension-client = { path = "../browser-extension-client" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }

@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -59,7 +60,9 @@ static volatile sig_atomic_t child_flag;
 static struct pointer_registry pointer_registry;
 static struct shot *shot_conn;
 static struct conn *shot_waiter;
-static char shot_up_path[108];
+static char wayland_upstream[sizeof(((struct sockaddr_un *)0)->sun_path)];
+static char wayland_listener[sizeof(wayland_upstream)];
+static const char *wayland_runtime;
 static struct focus *focus_conn;
 static struct dbus_proxy *dbus_conn;
 static char wayland_name_str[108];
@@ -1305,6 +1308,56 @@ static int connect_upstream(const char *path)
 	return fd;
 }
 
+/* Only consider conventional compositor socket names in automatic mode. */
+static const char *resolve_wayland_upstream(char *path, size_t len)
+{
+	if (*wayland_upstream) {
+		snprintf(path, len, "%s", wayland_upstream);
+		return NULL;
+	}
+
+	int n = snprintf(path, len, "%s/wayland-0", wayland_runtime);
+	if (n < 0 || (size_t)n >= len)
+		return "runtime directory path too long";
+	DIR *dir = opendir(wayland_runtime);
+	if (!dir)
+		return NULL; /* Report the OS error from connecting to wayland-0. */
+
+	bool found = false;
+	const char *error = NULL;
+	struct dirent *entry;
+	while ((entry = readdir(dir))) {
+		const char *name = entry->d_name;
+		if (strncmp(name, "wayland-", 8) || !name[8] ||
+		    name[8 + strspn(name + 8, "0123456789")])
+			continue;
+		char candidate[sizeof(wayland_upstream)];
+		n = snprintf(candidate, sizeof(candidate), "%s/%s", wayland_runtime, name);
+		if (n < 0 || (size_t)n >= sizeof(candidate))
+			continue;
+		struct stat st, listener;
+		if (stat(candidate, &st) < 0 || !S_ISSOCK(st.st_mode) ||
+		    !strcmp(candidate, wayland_listener) ||
+		    (stat(wayland_listener, &listener) == 0 &&
+		     st.st_dev == listener.st_dev && st.st_ino == listener.st_ino))
+			continue;
+		int fd = connect_upstream(candidate);
+		if (fd < 0)
+			continue;
+		close(fd);
+		if (found) {
+			error = "multiple Wayland sockets are available; specify -u or WAYLAND_DISPLAY";
+			break;
+		}
+		snprintf(path, len, "%s", candidate);
+		found = true;
+	}
+	closedir(dir);
+	if (!found && !strcmp(path, wayland_listener))
+		return "no upstream Wayland socket is available; specify -u or WAYLAND_DISPLAY";
+	return error;
+}
+
 static void ctl_queue_frame(struct conn *c, const unsigned char *frame, size_t len)
 {
 	c->rpc_replied = true;
@@ -2030,8 +2083,11 @@ static struct focus *focus_get(void)
 		focus_free(focus_conn);
 		focus_conn = NULL;
 	}
-	if (!focus_conn && *shot_up_path)
-		focus_conn = focus_connect(shot_up_path);
+	if (!focus_conn) {
+		char path[sizeof(wayland_upstream)];
+		if (!resolve_wayland_upstream(path, sizeof(path)))
+			focus_conn = focus_connect(path);
+	}
 	return focus_conn;
 }
 
@@ -2056,11 +2112,21 @@ static int ctl_screen(struct conn *self, char *line,
 	if (!shot_conn || shot_dead(shot_conn)) {
 		if (shot_conn)
 			shot_free(shot_conn);
-		shot_conn = *shot_up_path ? shot_connect(shot_up_path) : NULL;
+		shot_conn = NULL;
+		char upstream[sizeof(wayland_upstream)];
+		const char *error = resolve_wayland_upstream(upstream, sizeof(upstream));
+		if (error) {
+			snprintf(out, outlen, "err screen: %s\n", error);
+			return 1;
+		}
+		shot_conn = shot_connect(upstream);
+		if (!shot_conn) {
+			snprintf(out, outlen, "err screen: connect %s: %s\n",
+				 upstream, strerror(errno));
+			return 1;
+		}
 	}
-	if (!shot_conn)
-		snprintf(out, outlen, "err no upstream connection\n");
-	else if (shot_busy(shot_conn))
+	if (shot_busy(shot_conn))
 		snprintf(out, outlen, "err another capture in progress\n");
 	else if (shot_request(shot_conn, path, shot_done, self) < 0)
 		snprintf(out, outlen, "err screen: %s\n", strerror(errno));
@@ -3614,7 +3680,7 @@ static void daemon_usage(FILE *f)
 		"\n"
 		"  -n NAME   socket name to create        (default: wayluse)\n"
 		"  -u NAME   upstream display to proxy to\n"
-		"            (default: $WAYLAND_DISPLAY, or wayland-0)\n"
+		"            (default: $WAYLAND_DISPLAY, or autodetect)\n"
 		"  -X MODE   managed X11 display via on-demand xwayland-satellite:\n"
 		"            auto (default), off, or :N (0-99)\n"
 		"  -D MODE   D-Bus FileChooser portal proxy: auto (default) or off\n"
@@ -3726,22 +3792,27 @@ static int daemon_main(int argc, char **argv, const char *default_name)
 		}
 		if (!upstream)
 			upstream = getenv("WAYLAND_DISPLAY");
-		if (!upstream || !*upstream)
-			upstream = "wayland-0";
+		if (upstream && !*upstream)
+			upstream = NULL;
 
 		int rl = snprintf(sock_path, sizeof(sock_path),
 				  name[0] == '/' ? "%s" : "%s/%s",
 				  name[0] == '/' ? name : runtime,
 				  name[0] == '/' ? NULL : name);
-		int ul = snprintf(up_path, sizeof(up_path),
-				  upstream[0] == '/' ? "%s" : "%s/%s",
-				  upstream[0] == '/' ? upstream : runtime,
-				  upstream[0] == '/' ? NULL : upstream);
+		wayland_upstream[0] = 0;
+		int ul = upstream
+			? (upstream[0] == '/'
+			   ? snprintf(wayland_upstream, sizeof(wayland_upstream), "%s", upstream)
+			   : snprintf(wayland_upstream, sizeof(wayland_upstream), "%s/%s",
+				      runtime, upstream))
+			: 0;
 		if (rl < 0 || (size_t)rl >= sizeof(sock_path) ||
-		    ul < 0 || (size_t)ul >= sizeof(up_path)) {
+		    ul < 0 || (size_t)ul >= sizeof(wayland_upstream)) {
 			fprintf(stderr, "wayluse: socket path too long\n");
 			return 1;
 		}
+		wayland_runtime = runtime;
+		snprintf(wayland_listener, sizeof(wayland_listener), "%s", sock_path);
 		snprintf(wayland_name_str, sizeof(wayland_name_str), "%s", name);
 	}
 
@@ -3864,7 +3935,12 @@ static int daemon_main(int argc, char **argv, const char *default_name)
 			x_display);
 	} else {
 		fprintf(stderr, "wayluse: listening on %s\n", sock_path);
-		fprintf(stderr, "wayluse: proxying to %s\n", up_path);
+		const char *error = resolve_wayland_upstream(up_path, sizeof(up_path));
+		if (error)
+			fprintf(stderr, "wayluse: %s\n", error);
+		else
+			fprintf(stderr, "wayluse: proxying to %s%s\n", up_path,
+				*wayland_upstream ? "" : " (automatic; checked again on connection)");
 		fprintf(stderr, "wayluse: control socket: %s\n", ctl_path);
 		if (dbus_conn)
 			fprintf(stderr, "wayluse: D-Bus proxy: %s\n",
@@ -3929,9 +4005,6 @@ static int daemon_main(int argc, char **argv, const char *default_name)
 
 	struct conn *conns = NULL;
 	int next_id = 0;
-	if (x_display < 0)
-		snprintf(shot_up_path, sizeof(shot_up_path), "%s", up_path);
-
 	while (!stop_flag && !cmd_exited) {
 		if (child_flag) {
 			child_flag = 0;
@@ -4130,6 +4203,15 @@ static int daemon_main(int argc, char **argv, const char *default_name)
 					c->is_ctl = true;
 					c->next = conns;
 					conns = c;
+					continue;
+				}
+				const char *error = x_display < 0
+					? resolve_wayland_upstream(up_path, sizeof(up_path))
+					: NULL;
+				if (error) {
+					if (verbose)
+						fprintf(stderr, "wayluse: %s\n", error);
+					close(cfd);
 					continue;
 				}
 				int ufd = connect_upstream(up_path);
@@ -4362,6 +4444,9 @@ static void usage(FILE *f)
 		"  scroll <sel> <x> <y> <dx> <dy>\n"
 		"  shot <sel> <path>             window to PNG (.ppm for PPM)\n"
 		"  screen <path>                 screen capture to PNG\n"
+#ifdef WAYLUSE_RUST_ENTRY
+		"  screenshot -t tab:<id> <path> Chrome tab to PNG\n"
+#endif
 		"  toplevels                     list all compositor toplevels\n"
 		"  focus                         print the activated window\n"
 		"  focus <sel>|back              move real focus to a window\n"
@@ -4582,7 +4667,7 @@ static int ctl_client_main(int argc, char **argv,
 		return 1;
 	}
 	fputs(reply, stdout);
-	return 0;
+	return !strcmp(argv[0], "screen") && !strncmp(reply, "err ", 4);
 }
 
 static int launch_main(int argc, char **argv,
