@@ -41,8 +41,10 @@ int shot_request(struct shot *, const char *path,
 		 shot_done_fn done, void *ctx);
 void shot_detach(struct shot *, void *ctx);  /* waiter went away */
 
-/* Dependency-free PNG writer (RGB, no alpha). Shared with dump.c's
- * client-buffer peek. Returns 0 or -1 with errno set. */
+/* PNG writer (RGB, no alpha) with no link-time dependencies: the
+ * IDAT is DEFLATE-compressed through a dlopen'd libz when present,
+ * stored blocks otherwise. Shared with dump.c's client-buffer peek.
+ * Returns 0 or -1 with errno set. */
 int shot_write_png(const char *path, const uint8_t *rgb,
 		   uint32_t w, uint32_t h, uint32_t stride);
 
