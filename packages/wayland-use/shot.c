@@ -7,14 +7,17 @@
  *   ext_image_copy_capture_v1:    create_source -> create_session -> done
  *                                 -> create_frame -> attach/damage/capture
  *                                 -> ready
- * Buffers are anonymous memfd shm; frames land in PNG files written with
- * a built-in zlib-stored encoder (no dependencies).
+ * Buffers are anonymous memfd shm; frames land in PNG files written by
+ * a built-in encoder: DEFLATE through a dlopen'd libz when one is
+ * present, zlib stored blocks otherwise. Either way there are no
+ * link-time dependencies.
  */
 
 #define _GNU_SOURCE
 
 #include "shot.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -282,6 +285,146 @@ static uint32_t adler32_png(const uint8_t *p, size_t n)
 	return (b << 16) | a;
 }
 
+/* Wrap scan in a zlib stream of stored blocks. *out is malloc'd. */
+static int zlib_store(const uint8_t *scan, size_t raw, uint8_t **out,
+		      size_t *outlen)
+{
+	uint8_t *z = malloc(raw + raw / 65535 * 5 + 11);
+	if (!z)
+		return -1;
+	uint8_t *o = z;
+	*o++ = 0x78; /* zlib: 32K window, stored */
+	*o++ = 0x01;
+	size_t left = raw;
+	const uint8_t *p = scan;
+	while (left) {
+		uint16_t n = left > 65535 ? 65535 : (uint16_t)left;
+		left -= n;
+		*o++ = left == 0 ? 1 : 0;
+		*o++ = n & 0xff;
+		*o++ = n >> 8;
+		uint16_t nn = ~n;
+		*o++ = nn & 0xff;
+		*o++ = nn >> 8;
+		memcpy(o, p, n);
+		o += n;
+		p += n;
+	}
+	uint32_t ad = adler32_png(scan, raw);
+	*o++ = ad >> 24; *o++ = ad >> 16; *o++ = ad >> 8; *o++ = ad;
+	*out = z;
+	*outlen = (size_t)(o - z);
+	return 0;
+}
+
+/* ---------------- DEFLATE through a dlopen'd libz ----------------
+ *
+ * Same runtime-resolution pattern as dmabuf_read's libgbm: the
+ * binary keeps no link-time dependency, and systems without libz
+ * fall back to the stored encoder above. The z_stream layout is
+ * zlib's stable public ABI.
+ */
+struct z_stream_png {
+	uint8_t *next_in;
+	uint32_t avail_in;
+	size_t total_in;
+	uint8_t *next_out;
+	uint32_t avail_out;
+	size_t total_out;
+	char *msg;
+	void *state;
+	void *zalloc, *zfree, *opaque;
+	int data_type;
+	size_t adler;
+	size_t reserved;
+};
+
+static struct {
+	void *lib;
+	int tried;
+	const char *(*version)(void);
+	int (*init)(struct z_stream_png *, int, int, int, int, int,
+		    const char *, int);
+	int (*deflate)(struct z_stream_png *, int);
+	int (*end)(struct z_stream_png *);
+} z;
+
+static int zlib_load(void)
+{
+	if (z.tried)
+		return z.lib != NULL;
+	z.tried = 1;
+	static const char *names[] = { "libz.so.1", "libz.so" };
+	for (size_t i = 0; i < sizeof(names) / sizeof(*names) && !z.lib; i++)
+		z.lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+	if (!z.lib)
+		return 0;
+#define ZSYM(n, field) do { \
+		union { void *p; typeof(z.field) f; } u = \
+			{ dlsym(z.lib, n) }; \
+		if (!u.p) { dlclose(z.lib); z.lib = NULL; return 0; } \
+		z.field = u.f; \
+	} while (0)
+	ZSYM("zlibVersion", version);
+	ZSYM("deflateInit2_", init);
+	ZSYM("deflate", deflate);
+	ZSYM("deflateEnd", end);
+#undef ZSYM
+	return 1;
+}
+
+/* Compress scan into a zlib stream with DEFLATE. *out is malloc'd.
+ * Returns -1 when libz is unavailable or compression fails. */
+static int zlib_deflate(const uint8_t *scan, size_t raw, uint8_t **out,
+			size_t *outlen)
+{
+	if (raw > 0x3fffffffu || !zlib_load())
+		return -1;
+	struct z_stream_png zs;
+	memset(&zs, 0, sizeof(zs));
+	/* level 6, DEFLATED, 15 window bits (zlib wrapper), default
+	 * strategy: the stream carries its own header and adler32. */
+	if (z.init(&zs, 6, 8, 15, 8, 0, z.version(), (int)sizeof(zs)))
+		return -1;
+	size_t cap = raw + raw / 8 + 4096;
+	uint8_t *buf = malloc(cap);
+	if (!buf) {
+		z.end(&zs);
+		return -1;
+	}
+	zs.next_in = (uint8_t *)scan;
+	zs.avail_in = (uint32_t)raw;
+	zs.next_out = buf;
+	zs.avail_out = (uint32_t)(cap > 0x3fffffffu ? 0x3fffffffu : cap);
+	int ret;
+	do {
+		if (!zs.avail_out) {
+			size_t used = (size_t)(zs.next_out - buf);
+			uint8_t *nb = realloc(buf, cap * 2);
+			if (!nb) {
+				free(buf);
+				z.end(&zs);
+				return -1;
+			}
+			buf = nb;
+			zs.next_out = buf + used;
+			zs.avail_out = (uint32_t)(cap > 0x3fffffffu
+						  ? 0x3fffffffu : cap);
+			cap *= 2;
+		}
+		ret = z.deflate(&zs, 4 /* Z_FINISH */);
+	} while (ret == 0 /* Z_OK */);
+	size_t total = zs.total_out;
+	z.end(&zs);
+	if (ret != 1 /* Z_STREAM_END */) {
+		free(buf);
+		return -1;
+	}
+	*out = buf;
+	*outlen = total;
+	return 0;
+}
+
 /* RGB rows, stride bytes, no alpha. */
 int shot_write_png(const char *path, const uint8_t *rgb, uint32_t w,
 		   uint32_t h, uint32_t stride)
@@ -295,8 +438,9 @@ int shot_write_png(const char *path, const uint8_t *rgb, uint32_t w,
 			     8, 2, 0, 0, 0 };
 	size_t raw = (size_t)h * (1 + (size_t)w * 3);
 	uint8_t *scan = malloc(raw);
-	uint8_t *z = malloc(raw + raw / 65535 * 5 + 11);
-	int bad = !scan || !z;
+	uint8_t *z = NULL;
+	size_t zlen = 0;
+	int bad = !scan;
 	if (!bad) {
 		uint8_t *d = scan;
 		for (uint32_t y = 0; y < h; y++) {
@@ -304,29 +448,13 @@ int shot_write_png(const char *path, const uint8_t *rgb, uint32_t w,
 			memcpy(d, rgb + y * stride, w * 3);
 			d += w * 3;
 		}
-		uint8_t *o = z;
-		*o++ = 0x78; /* zlib: 32K window, stored */
-		*o++ = 0x01;
-		size_t left = raw;
-		const uint8_t *p = scan;
-		while (left) {
-			uint16_t n = left > 65535 ? 65535 : (uint16_t)left;
-			left -= n;
-			*o++ = left == 0 ? 1 : 0;
-			*o++ = n & 0xff;
-			*o++ = n >> 8;
-			uint16_t nn = ~n;
-			*o++ = nn & 0xff;
-			*o++ = nn >> 8;
-			memcpy(o, p, n);
-			o += n;
-			p += n;
-		}
-		uint32_t ad = adler32_png(scan, raw);
-		*o++ = ad >> 24; *o++ = ad >> 16; *o++ = ad >> 8; *o++ = ad;
-		if (fwrite(sig, 1, 8, f) != 8 ||
-		    png_chunk(f, "IHDR", ihdr, sizeof(ihdr)) ||
-		    png_chunk(f, "IDAT", z, (size_t)(o - z)))
+		if (zlib_deflate(scan, raw, &z, &zlen) &&
+		    zlib_store(scan, raw, &z, &zlen))
+			bad = 1;
+		if (!bad &&
+		    (fwrite(sig, 1, 8, f) != 8 ||
+		     png_chunk(f, "IHDR", ihdr, sizeof(ihdr)) ||
+		     png_chunk(f, "IDAT", z, zlen)))
 			bad = 1;
 	}
 	free(scan);

@@ -31,6 +31,8 @@ test: wayluse
 	/tmp/wayluse-overlay-test
 	$(CC) $(CFLAGS) -o /tmp/wayluse-commit-test tests/surface_commit.c dump.c shot.c dmabuf_read.c
 	/tmp/wayluse-commit-test
+	$(CC) $(CFLAGS) -o /tmp/wayluse-png-test tests/png_write.c shot.c -ldl
+	/tmp/wayluse-png-test
 	$(CC) $(CFLAGS) -o /tmp/wayluse-shot-subsurface-test tests/shot_subsurface.c dump.c shot.c dmabuf_read.c -ldl
 	/tmp/wayluse-shot-subsurface-test
 	$(CC) $(CFLAGS) -o /tmp/wayluse-globals-test tests/wayland_globals.c dump.c shot.c dmabuf_read.c
