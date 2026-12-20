@@ -12,6 +12,13 @@
  * libgbm is resolved at runtime so the binary stays portable: the
  * usual soname first, then /run/opengl-driver (NixOS GL impure dir),
  * then the nix store mesa-libgbm outputs.
+ *
+ * A tiled buffer can only be imported by the GPU that allocated it,
+ * so on multi-GPU machines the gbm path tries every render node
+ * until one accepts the buffer, and remembers the node that worked.
+ * Picking only the first render node that opens breaks readback
+ * whenever the exporting GPU is not that node (e.g. renderD128 is
+ * the iGPU while the compositor's clients render on the dGPU).
  */
 
 #define _GNU_SOURCE
@@ -49,10 +56,10 @@ struct gbm_import_fd_modifier_data {
 	uint64_t modifier;
 };
 
+#define GBM_NODES 16 /* renderD128 .. renderD143 */
+
 static struct {
 	void *lib;
-	int drm_fd;
-	struct gbm_device *dev;
 	struct gbm_device *(*create_device)(int);
 	struct gbm_bo *(*bo_import)(struct gbm_device *, uint32_t,
 				    void *, uint32_t);
@@ -61,17 +68,30 @@ static struct {
 	void (*bo_unmap)(struct gbm_bo *, void *);
 	void (*bo_destroy)(struct gbm_bo *);
 	void (*device_destroy)(struct gbm_device *);
-} g;
+	struct {
+		int fd; /* -1 until opened */
+		struct gbm_device *dev;
+		int dead; /* node absent or device creation failed */
+	} nodes[GBM_NODES];
+	int pref; /* node index that last imported a buffer, -1 = none */
+} g = { .pref = -1 };
 
 static void gbm_shutdown(void)
 {
-	if (g.dev && g.device_destroy)
-		g.device_destroy(g.dev);
-	g.dev = NULL;
+	for (int i = 0; i < GBM_NODES; i++) {
+		if (g.nodes[i].dev) {
+			if (g.device_destroy)
+				g.device_destroy(g.nodes[i].dev);
+			close(g.nodes[i].fd);
+		}
+		g.nodes[i].dev = NULL;
+		g.nodes[i].fd = -1;
+		g.nodes[i].dead = 0;
+	}
+	g.pref = -1;
 	if (g.lib)
 		dlclose(g.lib);
 	g.lib = NULL;
-	g.drm_fd = -1;
 }
 
 static int gbm_open_lib(void)
@@ -116,31 +136,31 @@ fail:
 	return -1;
 }
 
-static struct gbm_device *gbm_dev(void)
+/* The gbm device for render node i (renderD128 + i), created lazily
+ * and cached. A node that is absent or cannot create a device is
+ * remembered as dead so later reads do not probe it again. */
+static struct gbm_device *gbm_node(int i)
 {
-	if (g.dev)
-		return g.dev;
-	if (!g.lib && gbm_open_lib())
+	if (g.nodes[i].dev)
+		return g.nodes[i].dev;
+	if (g.nodes[i].dead)
 		return NULL;
-	for (int n = 128; n < 144 && !g.dev; n++) {
-		char p[32];
-		snprintf(p, sizeof(p), "/dev/dri/renderD%d", n);
-		g.drm_fd = open(p, O_RDWR | O_CLOEXEC);
-		if (g.drm_fd >= 0) {
-			g.dev = g.create_device(g.drm_fd);
-			if (!g.dev) {
-				close(g.drm_fd);
-				g.drm_fd = -1;
-			}
-		}
-	}
-	if (!g.dev) {
-		if (g.lib)
-			dlclose(g.lib);
-		g.lib = NULL;
+	char p[32];
+	snprintf(p, sizeof(p), "/dev/dri/renderD%d", 128 + i);
+	int fd = open(p, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		g.nodes[i].dead = 1;
 		return NULL;
 	}
-	return g.dev;
+	struct gbm_device *dev = g.create_device(fd);
+	if (!dev) {
+		close(fd);
+		g.nodes[i].dead = 1;
+		return NULL;
+	}
+	g.nodes[i].fd = fd;
+	g.nodes[i].dev = dev;
+	return dev;
 }
 
 /* Per-format byte layout: fourcc -> bytes/px + channel order + alpha for
@@ -214,16 +234,10 @@ static int linear_read(const struct dmbuf_info *b, uint8_t *dst, int out_bpp)
 	return 0;
 }
 
-static int gbm_read(const struct dmbuf_info *b, uint8_t *dst, int out_bpp)
+static int gbm_read_on(struct gbm_device *dev, const struct dmbuf_info *b,
+		       uint8_t *dst, int out_bpp, int bpp, int bgr,
+		       int has_alpha)
 {
-	if (b->nplanes < 1 || b->nplanes > GBM_MAX_PLANES)
-		return -1;
-	int bpp, bgr, has_alpha;
-	if (px_layout(b->fmt, &bpp, &bgr, &has_alpha))
-		return -1;
-	struct gbm_device *dev = gbm_dev();
-	if (!dev)
-		return -1;
 	struct gbm_import_fd_modifier_data d;
 	memset(&d, 0, sizeof(d));
 	d.width = b->w;
@@ -240,16 +254,12 @@ static int gbm_read(const struct dmbuf_info *b, uint8_t *dst, int out_bpp)
 			     : b->modifier;
 	struct gbm_bo *bo = g.bo_import(dev, GBM_BO_IMPORT_FD_MODIFIER,
 					&d, 0);
-	if (!bo) {
-		fprintf(stderr, "dmabuf_read: gbm_bo_import failed\n");
+	if (!bo)
 		return -1;
-	}
 	uint32_t stride = 0;
 	void *mdata = NULL;
 	uint8_t *m = g.bo_map(bo, 0, 0, b->w, b->h,
 			      GBM_BO_TRANSFER_READ, &stride, &mdata);
-	if (!m)
-		fprintf(stderr, "dmabuf_read: gbm_bo_map failed\n");
 	if (m) {
 		to_pixels(m, stride, dst, out_bpp, b->w, b->h, bpp, bgr,
 			  has_alpha, b->flags & 1);
@@ -257,6 +267,48 @@ static int gbm_read(const struct dmbuf_info *b, uint8_t *dst, int out_bpp)
 	}
 	g.bo_destroy(bo);
 	return m ? 0 : -1;
+}
+
+static int gbm_read(const struct dmbuf_info *b, uint8_t *dst, int out_bpp)
+{
+	if (b->nplanes < 1 || b->nplanes > GBM_MAX_PLANES)
+		return -1;
+	int bpp, bgr, has_alpha;
+	if (px_layout(b->fmt, &bpp, &bgr, &has_alpha))
+		return -1;
+	if (!g.lib && gbm_open_lib())
+		return -1;
+	/* The exporting GPU is the only one that can import a tiled
+	 * buffer, and it is not necessarily the first render node.
+	 * Try the node that worked last time first, then the rest in
+	 * scan order. */
+	int tried = 0;
+	if (g.pref >= 0) {
+		struct gbm_device *dev = gbm_node(g.pref);
+		if (dev) {
+			tried++;
+			if (!gbm_read_on(dev, b, dst, out_bpp, bpp, bgr,
+					 has_alpha))
+				return 0;
+		}
+	}
+	for (int i = 0; i < GBM_NODES; i++) {
+		if (i == g.pref)
+			continue;
+		struct gbm_device *dev = gbm_node(i);
+		if (!dev)
+			continue;
+		tried++;
+		if (!gbm_read_on(dev, b, dst, out_bpp, bpp, bgr, has_alpha)) {
+			g.pref = i;
+			return 0;
+		}
+	}
+	if (tried)
+		fprintf(stderr, "dmabuf_read: gbm import/map failed on %d"
+			" render node(s) for fmt=%08x mod=%016llx\n",
+			tried, b->fmt, (unsigned long long)b->modifier);
+	return -1;
 }
 
 static int dmbuf_read_impl(const struct dmbuf_info *b, uint8_t *dst, int out_bpp)
